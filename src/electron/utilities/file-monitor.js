@@ -184,6 +184,49 @@ class FileMonitor {
 
     
     /**
+     * Checks whether the log path now points to a different file from the one
+     * that is open, for example after the log was renamed and EverQuest started a
+     * new one.
+     *
+     * @returns {Promise<boolean>} True if the log is missing, or is a different file from the open one.
+     *
+     * @param {fs.promises.FileHandle} file The open log file.
+     */
+    async #logWasReplaced( file ) {
+        let pathStats;
+        try {
+            pathStats = await fsp.stat( this.filePath, { bigint: true } );
+        } catch ( error ) {
+            // The log is missing, so it was renamed or deleted.
+            return true;
+        }
+
+        if ( !pathStats.isFile() ) {
+            return true;
+        }
+
+        const openStats = await file.stat( { bigint: true } );
+
+        // Some file systems don't give files an ID. Then fall back to the size
+        // check in the read loop, which catches a new log once it's smaller than
+        // the read position.
+        if ( pathStats.ino === 0n || openStats.ino === 0n ) {
+            return false;
+        }
+
+        return pathStats.ino !== openStats.ino || pathStats.dev !== openStats.dev;
+    }
+
+
+
+
+
+
+
+
+
+
+    /**
      * Waits for the log file to exist, and then resolves the promise with the file stats.
      * 
      * @returns {Promise<fs.Stats>} A promise that resolves when the file exists.
@@ -385,18 +428,118 @@ class FileMonitor {
             let emptyReadCount = 0;
             let readCount = 0;
 
+            /**
+             * Splits text read from the log into lines and passes on the complete ones.
+             *
+             * @param {string} read The text read from the log.
+             */
+            const handleText = ( read ) => {
+                let lines = read.split( /\r\n|\r|\n/gmi ).filter( l => l?.length > 0 );
+
+                if ( lines.length > 0 ) {
+
+                    if ( !lines[ 0 ].match( /^\[(.*?)\]\s*/i ) ) {
+                        if ( prevLines?.length > 0 ) {
+                            // If the first line is incomplete, append it to the last line of the previous read.
+                            lines[ 0 ] = prevLines[ prevLines.length - 1 ] + lines[ 0 ];
+                        } else {
+                            // If there are no previous lines, we ignore the first line.
+                            lines.shift();
+                        }
+                    }
+
+                    let incompleteLine = undefined;
+                    if ( lines.length > 0 && !lines[ lines.length - 1 ].match( /^\[(.*?)\]\s*/i ) ) {
+                        // If the last line is incomplete, we ignore it for now.
+                        incompleteLine = lines.pop();
+                    }
+
+                    onChunkRead( lines );
+
+                    if ( incompleteLine ) {
+                        // If there was an incomplete line, we add it to the prevLines array.  This will be prepended to the next read's first line.
+                        lines.push( incompleteLine );
+                        incompleteLine = undefined;
+                    }
+                    prevLines = lines;
+
+                    readCount = 0;
+                    emptyReadCount = 0;
+                }
+            };
+
+            /**
+             * Reads whatever is left of the open file after the log was replaced,
+             * so triggers on its last lines still fire.
+             */
+            const finishOldFile = async () => {
+                const remaining = Number( ( await file.stat() ).size ) - position;
+                if ( remaining > 0 && remaining <= maxReadSize ) {
+                    const data = await file.read( Buffer.alloc( remaining ), 0, remaining, position );
+                    position += data.bytesRead;
+                    handleText( data.buffer.toString( 'utf-8', 0, data.bytesRead ) );
+                }
+            };
+
+            /**
+             * Handles an error while reading, retrying until there have been too many.
+             *
+             * @param {any} error The error.
+             */
+            const onReadError = async ( error ) => {
+                sendException( {
+                    label: 'LogMonitor.MonitorLines',
+                    message: `${error}`,
+                    payload: error,
+                } );
+
+                if ( file ) {
+                    await file.close().catch( () => { } );
+                }
+
+                this.#readErrorCount++;
+                if ( this.#readErrorCount >= maxReadErrors ) {
+                    this.#monitoring = false;
+                    reject( error );
+                } else {
+                    setTimeout( () => this.#doMonitorLines( onChunkRead, resolve, reject, position, prevLines ), readErrorDelayMs );
+                }
+            };
+
             const parse = async () => {
 
-                let exists = fs.existsSync( this.filePath );
+                try {
+                    if ( await this.#logWasReplaced( file ) ) {
+                        // The log was renamed or deleted, for example by a log
+                        // backup. Finish the old file, then follow the new log
+                        // from its start once EverQuest creates it.
+                        await finishOldFile();
+                        sendLog( `File Monitor > ${this.filePath} was replaced, waiting for the new log file.` );
 
-                if ( !exists ) {
-                    sendLog( `File Monitor > ${this.filePath} does not exist, waiting for new log file.` );
-                    stats = await this.waitForLogFile();
-                    file?.close();
-                    file = await fsp.open( this.filePath, 'r' );
+                        // Reset before opening, so a retry after an error also
+                        // starts the new log from its start.
+                        position = 0;
+                        prevLines = [];
+
+                        await this.waitForLogFile();
+                        await file.close();
+                        file = await fsp.open( this.filePath, 'r' );
+
+                        setTimeout( () => parse(), readDelayMs );
+                        return;
+                    }
+                } catch ( error ) {
+                    await onReadError( error );
+                    return;
                 }
 
                 stats = await this.checkFile();
+
+                if ( !stats ) {
+                    // The log went missing since the check above; the next check handles it.
+                    setTimeout( () => parse(), readDelayMs );
+                    return;
+                }
 
                 if ( stats.size < position ) {
                     sendLog( `File Monitor > ${this.filePath} exists, resetting read position.` );
@@ -459,40 +602,9 @@ class FileMonitor {
                     } else {
                         emptyReadCount = 0;
                     }
-                    
-                    let lines = read.split( /\r\n|\r|\n/gmi ).filter( l => l?.length > 0 );
-                    
-                    if ( lines.length > 0 ) {
 
-                        if ( !lines[ 0 ].match( /^\[(.*?)\]\s*/i ) ) {
-                            if ( prevLines?.length > 0 ) {
-                                // If the first line is incomplete, append it to the last line of the previous read.
-                                lines[ 0 ] = prevLines[ prevLines.length - 1 ] + lines[ 0 ];
-                            } else {
-                                // If there are no previous lines, we ignore the first line.
-                                lines.shift();
-                            }
-                        }
+                    handleText( read );
 
-                        let incompleteLine = undefined;
-                        if ( !lines[ lines.length - 1 ].match( /^\[(.*?)\]\s*/i ) ) {
-                            // If the last line is incomplete, we ignore it for now.
-                            incompleteLine = lines.pop();
-                        }
-    
-                        onChunkRead( lines );
-
-                        if ( incompleteLine ) {
-                            // If there was an incomplete line, we add it to the prevLines array.  This will be prepended to the next read's first line.
-                            lines.push( incompleteLine );
-                            incompleteLine = undefined;
-                        }
-                        prevLines = lines;
-    
-                        readCount = 0;
-                        emptyReadCount = 0;
-                    }
-                    
                     if ( !this.#stopMonitor ) {
                         this.#readErrorCount = 0;
                         setTimeout( () => parse(), readDelayMs );
@@ -509,26 +621,8 @@ class FileMonitor {
                     }
 
                 } catch ( error ) {
-
-                    sendException( {
-                        label: 'LogMonitor.MonitorLines',
-                        message: `${error}`,
-                        payload: error,
-                    } );
-
-                    if ( file ) {
-                        await file.close();
-                    }
-
-                    this.#readErrorCount++;
-                    if ( this.#readErrorCount >= maxReadErrors ) {
-                        this.#monitoring = false;
-                        reject( error );
-                    } else {
-                        setTimeout( () => this.#doMonitorLines( onChunkRead, resolve, reject, position, prevLines ), readErrorDelayMs );
-                    }
+                    await onReadError( error );
                 }
-                
 
             };
 
