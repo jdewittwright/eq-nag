@@ -72,13 +72,14 @@ export class DeathRecapDialogComponent implements OnInit {
         if ( this.fileSelector.nativeElement.files?.length > 0 ) {
             const characterLogPath: string = window.api.getPathForFile( this.fileSelector.nativeElement.files[ 0 ] );
 
-            let results = /eqlog_(?<Character>.*)_(?<Server>[a-z]*)\.txt$/gi.exec( characterLogPath );
-            if ( results != null && results?.groups?.Character != null && results?.groups?.Server != null ) {
+            // Only Daybreak and THJ logs, as before.
+            const log = window.api.parseLogFileName( characterLogPath );
+            if ( log?.kind === 'daybreak' || log?.kind === 'thj' ) {
 
                 let option: CharacterModel = new CharacterModel();
 
-                option.name = results.groups.Character;
-                option.server = results.groups.Server;
+                option.name = log.character;
+                option.server = log.server;
                 option.logFile = `${characterLogPath}`;
 
                 this.model = option;
