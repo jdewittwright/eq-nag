@@ -340,12 +340,12 @@ app.on( 'web-contents-created', ( event, contents ) => {
 /** @type {WeakMap<Electron.WebContents, string>} */
 const pageLoadUrls = new WeakMap();
 
-// The hidden worker windows (log watcher, combat watcher, log backup, scraper)
+// The hidden worker windows (log watcher, combat watcher, scraper)
 // are left to the code that runs them, e.g. the log watcher's hang watchdog
 // crashes and replaces hung watchers on purpose.  Every other window is one of
 // Nag's own pages.  (Those can't be matched by address: once Angular starts,
 // the main window and its dialogs report addresses like file:///F:/#/dashboard.)
-const workerPageRegex = /\/threads\/(log-watcher|combat-watcher|log-backup|scraper-eqsr)\.html/i;
+const workerPageRegex = /\/threads\/(log-watcher|combat-watcher|scraper-eqsr)\.html/i;
 /** A page that crashes this many times within the time window isn't reloaded again. */
 const pageCrashLimit = 3;
 const pageCrashWindowMs = 60 * 1000;
@@ -886,18 +886,6 @@ ipcMain.on( 'death-recap:find-deaths:results',
     }
 );
 
-ipcMain.on( 'main:archive:progress',
-    /**
-     * Passes the backup progress event to the main window.
-     * 
-     * @param {any} event Event args.
-     * @param {Progress} progress The current backup progress.
-     */
-    ( event, progress ) => {
-        mainWindow.webContents.send( 'archive:progress', progress );
-    }
-);
-
 // TODO: Update the github pages with a list of available console commands.
 ipcMain.on( 'console:command',
     /**
@@ -913,7 +901,7 @@ ipcMain.on( 'console:command',
                 if ( commands.length > 1 ) {
                     if ( commands[ 1 ] === 'backup' ) {
                         try {
-                            await logBootstrap.backupLogFiles( userPreferences.logMaintenanceRules, userPreferences.logMaintenanceHistory?.length ?? 0 );
+                            await logBootstrap.backupLogFiles();
                             event.sender.send( 'console:success', { label: 'Backup Event', message: 'Log backup completed successfully.', timestamp: new Date() } );
                         } catch ( error ) {
                             log.error( error );
@@ -1002,11 +990,15 @@ var logBootstrapRef = new ForwardRef( () => logBootstrap ? logBootstrap : null )
 const executeScheduledLogMaintenance = async ( intervalDate, rules, cronSchedule ) => {
     
     try {
-        await logBootstrap.backupLogFiles( rules, userPreferences.logMaintenanceHistory?.length ?? 0 );
+        await logBootstrap.backupLogFiles();
         userPreferences.addLogMaintenanceHistory( intervalDate, cronSchedule, true );
-        
+
     } catch ( error ) {
         log.error( error );
+        // Recorded as failed, so the scheduler waits for the next scheduled
+        // time instead of trying again every minute. Logs that weren't
+        // archived are left as they are.
+        userPreferences.addLogMaintenanceHistory( intervalDate, cronSchedule, false );
 
     }
 

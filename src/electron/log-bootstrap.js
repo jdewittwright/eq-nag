@@ -11,6 +11,7 @@ const log = require( 'electron-log' );
 const ForwardRef = require( './forward-ref' );
 const { LogMaintenancePlanTypes, LogMaintenanceRules, ArchiveFilePrefix, SimulationProgress } = require( "./data/models/common" );
 const { isSuspect } = require( "./utilities/regex-safety" );
+const { LogArchiver, archiveEntryName, archiveOutputPath, defaultArchiveFolder } = require( "./log-archiver" );
 const CombatDatabase = require( "./data/combat-database" );
 const customAlphabet = require( 'nanoid' ).customAlphabet;
 const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -108,8 +109,8 @@ class LogBootstrapper {
     /** @type {{logFile: string, size: number}[]} */
     #filesForArchive = [];
 
-    /** @type {BrowserWindow} */
-    #logBackupWindow = null;
+    /** @type {LogArchiver} */
+    #archiver = null;
 
     /** @type {boolean} */
     #isDev = false;
@@ -117,9 +118,9 @@ class LogBootstrapper {
     /** @type {number} */
     #backupWaitId = null;
 
-    /** @type {boolean]} */
+    /** @type {boolean} */
     get isBackupProcessing() {
-        return this.#logBackupWindow != null;
+        return this.#archiver?.isBusy === true;
     }
 
     /** @type {(character: string) => void} */
@@ -150,6 +151,16 @@ class LogBootstrapper {
         mainWinRef = mainWindowRef;
         this.#userPreferences = userPreferences;
         this.#isDev = isDev;
+        this.#archiver = new LogArchiver( {
+            isDev,
+            log,
+            onProgress: progress => {
+                const mainWindow = mainWindowRef?.reference;
+                if ( mainWindow && !mainWindow.isDestroyed() ) {
+                    mainWindow.webContents.send( 'archive:progress', progress );
+                }
+            },
+        } );
         const $this = this;
 
         ipcMain.on( 'app:clear-log-history', ( event ) => {
@@ -576,28 +587,20 @@ class LogBootstrapper {
 
 
     /**
-     * Checks for an active archive process to complete before beginning a new 
-     * one.
+     * Archives the logs gathered by #addToArchive. The archiver runs one job at
+     * a time, so this waits for any job already running.
      */
-    #waitForArchive() {
+    async #waitForArchive() {
 
-        if ( this.#logBackupWindow == null ) {
+        const logFiles = this.#filesForArchive.map( f => f.logFile );
+        this.#filesForArchive = [];
 
-            this.#logBackupWindow = startLogBackup( this.#filesForArchive.map( f => f.logFile ), this.#userPreferences.everquestInstallFolder, this.#isDev, null, this.#userPreferences.logMaintenanceHistory?.length ?? 0 );
-
-            // Reset the archive files.
-            this.#filesForArchive = [];
-            
-            this.#logBackupWindow.on( 'closed', () => {
-                this.#userPreferences.addLogMaintenanceHistory( new Date(), 'Backup by Size', true );
-                this.#logBackupWindow = null;
-            } );
-
-        } else if ( this.#filesForArchive?.length > 0 ) {
-            this.#backupWaitId = setTimeout( () => this.#waitForArchive(), checkInterval + 1000 );
-        } else {
-            
+        if ( logFiles.length === 0 ) {
+            return;
         }
+
+        const result = await this.#archiveFiles( logFiles );
+        this.#userPreferences.addLogMaintenanceHistory( new Date(), 'Backup by Size', result.failed.length === 0 );
 
     }
 
@@ -611,24 +614,77 @@ class LogBootstrapper {
 
 
     /**
-     * Starts the backup process for all tracked log files.
-     * @param {LogMaintenanceRules} logMaintenanceRules The log maintenance rules.
-     * @param {number} backupIndex The index of this backup event in the history.
+     * Archives each file into its own zip, then deletes the files that were
+     * archived. Files that weren't are left where they are.
+     *
+     * @returns {Promise<import('./log-archiver').ArchiveResult>} Which files were archived, and which weren't.
+     *
+     * @param {string[]} logFiles The files to archive (the renamed `archive_` logs).
      */
-    backupLogFiles( logMaintenanceRules, backupIndex ) {
+    async #archiveFiles( logFiles ) {
+
+        const now = new Date();
+        const archives = [];
+        const failed = [];
+
+        for ( const source of logFiles ) {
+            try {
+                const entryName = archiveEntryName( source );
+                const folder = defaultArchiveFolder( source, this.#userPreferences.everquestInstallFolder );
+                archives.push( { source, entryName, output: archiveOutputPath( folder, entryName, now ) } );
+            } catch ( error ) {
+                failed.push( { source, error: `${error?.message ?? error}` } );
+            }
+        }
+
+        const result = await this.#archiver.archive( archives );
+        result.failed.push( ...failed );
+
+        for ( const { source, output } of result.archived ) {
+            log.info( `LogBootstrap > Archived ${source} to ${output}` );
+            // The log is safely in its zip by now, so a file that can't be deleted isn't a failed backup.
+            await fsp.rm( source ).catch( error => log.error( `LogBootstrap > Could not delete ${source}`, error ) );
+        }
+
+        for ( const { source, error } of result.failed ) {
+            log.error( `LogBootstrap > Could not archive ${source}: ${error}` );
+        }
+
+        return result;
+    }
+
+
+
+
+
+
+
+
+
+
+    /**
+     * Archives every watched log now: renames each one, archives it into its
+     * own zip, and deletes the renamed file once it's archived.
+     *
+     * @returns {Promise<void>} Rejects if any log couldn't be archived.
+     */
+    backupLogFiles() {
 
         let p = new Promise( async ( resolve, reject ) => {
-            
+
+            /** @type {string[]} */
+            let logFiles = [];
+            /** @type {string[]} */
+            const interrupted = [];
+
             try {
-                
-                /** @type {string[]} */
-                let logFiles = [];
-                
+
                 // Stop all running watchers and add to the archive queue
                 for ( let characterId in logWatchers ) {
                     if ( logWatchers.hasOwnProperty( characterId ) ) {
                         logWatchers[ characterId ].interrupt();
-                
+                        interrupted.push( characterId );
+
                         // Lets only operate on existing files. This operation is
                         // executed outside the check loop, we need to ensure that the 
                         // file actually exists.
@@ -651,48 +707,28 @@ class LogBootstrapper {
                     }
                 }
 
-                if ( logFiles.length === 0 ) {
-                    log.info( 'LogBootstrap > No log files to backup, exiting.' );
-                    resolve();
-                    return;
-                }
-
-                ipcMain.on( 'log:backup:critical-failure', ( event, error ) => {
-                    if ( this.#logBackupWindow ) {
-                        this.#logBackupWindow.close();
-                        this.#logBackupWindow = null;
-                    }
-    
-                    reject( error );
-                } );
-
-                this.#logBackupWindow = startLogBackup( logFiles, this.#userPreferences.everquestInstallFolder, this.#isDev, logMaintenanceRules.logSchedule.dayOfWeek, backupIndex ?? 0 );
-
-                // Reset the archive files.
-                this.#filesForArchive = [];
-        
-                this.#logBackupWindow.on( 'closed', () => {
-                    ipcMain.removeAllListeners( 'log:backup:critical-failure' );
-                    this.#logBackupWindow = null;
-                    resolve();
-                } );
-        
-                // Once the files have been renamed and the backup process has started,
-                // let's restart the watchers.
-                for ( let characterId in logWatchers ) {
-                    if ( logWatchers.hasOwnProperty( characterId ) ) {
-                        logWatchers[ characterId ].start();
-                    }
-                }
-                
             } catch ( error ) {
-                
-                if ( this.#logBackupWindow ) {
-                    this.#logBackupWindow.close();
-                    this.#logBackupWindow = null;
-                }
-
+                // Some logs may already be renamed; they're still archived below.
+                log.error( 'LogBootstrap > Could not rename every log for the backup.', error );
                 reject( error );
+            } finally {
+                // Once the files have been renamed, restart the watchers that were stopped.
+                for ( const characterId of interrupted ) {
+                    logWatchers[ characterId ]?.start();
+                }
+            }
+
+            if ( logFiles.length === 0 ) {
+                log.info( 'LogBootstrap > No log files to backup, exiting.' );
+                resolve();
+                return;
+            }
+
+            const result = await this.#archiveFiles( logFiles );
+            if ( result.failed.length > 0 ) {
+                reject( new Error( `Could not archive ${result.failed.length} of ${logFiles.length} logs: ${result.failed.map( f => `${f.source} (${f.error})` ).join( '; ' )}` ) );
+            } else {
+                resolve();
             }
 
         } );
@@ -904,7 +940,10 @@ class LogBootstrapper {
         }
 
         await this.closeCombatWatcher();
-        
+
+        // Ends a running log backup. Logs it hadn't finished stay as they are.
+        this.#archiver?.stop();
+
     }
 
 
@@ -1022,14 +1061,15 @@ class LogBootstrapper {
 
 
 /**
- * The settings for the hidden windows that watch logs and back them up.
+ * The settings for the hidden windows that watch logs.  (Log backups run in a
+ * utilityProcess instead; see log-archiver.js.)
  *
  * Their code runs in a preload, which keeps Node access, while the page itself
  * gets none: context isolation keeps the page from reaching the preload, and
  * the pages load no scripts.  Chat lines come from other players, so anything
  * that ends up in these pages' DOM can't run code with Node access.
  *
- * @param {'log-watcher' | 'combat-watcher' | 'log-backup'} worker The worker's preload name.
+ * @param {'log-watcher' | 'combat-watcher'} worker The worker's preload name.
  * @param {boolean} isDev Allows the dev tools if true.
  * @returns {Electron.WebPreferences}
  */
@@ -1294,36 +1334,6 @@ function changeCombatCharacter( character, logPosition, sendTick ) {
 
 
 
-/**
- * Spins up a new log backup window to backup the specified log files.
- * 
- * @param {string[]} logFiles 
- * @param {string} everquestInstallFolder
- * @param {boolean} isDev
- * @param {number[]|null} daysOfWeek
- * @param {number} backupIndex
- */
-function startLogBackup( logFiles, everquestInstallFolder, isDev, daysOfWeek, backupIndex ) {
-    
-    let logBackupWindow = new BrowserWindow( {
-        show: isDev === true,
-        webPreferences: workerWebPreferences( 'log-backup', isDev ),
-    } );
-
-    if ( isDev ) {
-        logBackupWindow.webContents.openDevTools( { mode: 'undocked' } );
-    }
-    // URLSearchParams encodes every value, so paths containing &, #, + or % arrive intact.
-    const query = new URLSearchParams( {
-        logFiles: JSON.stringify( logFiles ),
-        eqFolder: everquestInstallFolder ?? '',
-        daysOfWeek: JSON.stringify( daysOfWeek ?? [] ),
-        i: `${backupIndex}`,
-    } );
-    logBackupWindow.loadURL( `file://${__dirname}/threads/log-backup.html?${query}` );
-
-    return logBackupWindow;
-}
 
 
 
