@@ -64,6 +64,8 @@ try {
         check( `Web security stays on (${b.where})`, !/webSecurity\s*:\s*false/.test( b.text ) );
     }
 
+    check( 'The log watchers aren\'t slowed down in the background', /backgroundThrottling\s*:\s*false/.test( workerPrefs ) );
+
     // Only these preloads need Node, so only their windows may skip the sandbox.
     const unsandboxedPreloads = [ 'death-recap', '${worker}' ];
     for ( const b of all ) {

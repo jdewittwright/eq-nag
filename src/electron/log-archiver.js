@@ -14,19 +14,9 @@ const workerPath = path.join( __dirname, 'threads', 'log-archive-worker.js' );
  * @property {string} output The full path of the zip to write.
  *
  * @typedef {object} ArchiveResult
- * @property {{ source: string, output: string, bytes: number }[]} archived The logs that were archived.
+ * @property {{ source: string, output: string, bytes: number, sourceBytes: number }[]} archived The logs that were archived, with the size of the zip and of what was read from the log.
  * @property {{ source: string, error: string }[]} failed The logs that weren't.
  */
-
-/**
- * The name a log has inside its zip: its own name, without the old backup's
- * `archive_` prefix.
- *
- * @param {string} source The file being archived.
- */
-function archiveEntryName( source ) {
-    return path.basename( source ).replace( /^archive_/i, '' );
-}
 
 /**
  * The folder a log's zip goes in when no destination is set: the EverQuest Logs
@@ -51,12 +41,16 @@ function defaultArchiveFolder( source, everquestInstallFolder ) {
  *
  * @param {string} folder The folder the zip goes in.
  * @param {string} entryName The log's name, as it is in the zip.
- * @param {Date} date When the archive was made.
+ * @param {Date} date When the log was renamed for the backup.
+ * @param {object} [options]
+ * @param {Set<string>} [options.taken] Paths given to other logs in the same job.
+ * @param {boolean} [options.ignoreExisting] Returns the first name, even if it's taken.
  */
-function archiveOutputPath( folder, entryName, date = new Date() ) {
+function archiveOutputPath( folder, entryName, date = new Date(), { taken = new Set(), ignoreExisting = false } = {} ) {
     const base = `${entryName.replace( /\.txt$/i, '' )}_${Math.floor( date.getTime() / 1000 )}_archived`;
     let candidate = path.join( folder, `${base}.zip` );
-    for ( let n = 2; fs.existsSync( candidate ) || fs.existsSync( `${candidate}.partial` ); n++ ) {
+    const isTaken = file => taken.has( file ) || fs.existsSync( file ) || fs.existsSync( `${file}.partial` );
+    for ( let n = 2; !ignoreExisting && isTaken( candidate ); n++ ) {
         candidate = path.join( folder, `${base}-${n}.zip` );
     }
     return candidate;
@@ -208,7 +202,7 @@ class LogArchiver {
                         break;
                     case 'archived':
                         reported.add( message.source );
-                        result.archived.push( { source: message.source, output: message.output, bytes: message.bytes } );
+                        result.archived.push( { source: message.source, output: message.output, bytes: message.bytes, sourceBytes: message.sourceBytes } );
                         break;
                     case 'archiveFailed':
                         reported.add( message.source );
@@ -242,4 +236,4 @@ class LogArchiver {
 
 }
 
-module.exports = { LogArchiver, archiveEntryName, archiveOutputPath, defaultArchiveFolder, workerPath };
+module.exports = { LogArchiver, archiveOutputPath, defaultArchiveFolder, workerPath };

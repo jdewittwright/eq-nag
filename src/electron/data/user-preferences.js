@@ -6,6 +6,7 @@ const fs = require( 'fs' );
 const { SharedTriggerPermissions } = require( './models/sharing-service' );
 const { FctStylesModel } = require( './models/fct' );
 const { StyleProperties, LogMaintenanceRules, LogMaintenanceHistory, UserPreferencesStoreModel } = require( './models/common' );
+const { logBackupSchedule } = require( '../utilities/log-schedule' );
 const archiver = require( 'archiver' );
 const FsUtilities = require( '../utilities/file-system' );
 const LogBootstrapper = require( "../log-bootstrap" );
@@ -460,6 +461,11 @@ class UserPreferencesStore extends Store {
         return this.#data.logMaintenanceRules ? this.#data.logMaintenanceRules : new LogMaintenanceRules();
     }
     set logMaintenanceRules( val ) {
+        const schedule = logBackupSchedule( val );
+        if ( schedule != null && schedule !== logBackupSchedule( this.#data.logMaintenanceRules ) ) {
+            // A new schedule starts from now, so times before it don't count as missed.
+            this.#data.lastScheduledLogBackup = new Date().toISOString();
+        }
         this.#data.logMaintenanceRules = val;
         this.storeDataFile( this.#data );
     }
@@ -473,9 +479,21 @@ class UserPreferencesStore extends Store {
         this.storeDataFile( this.#data );
     }
 
-    /** @type {Date} The last date the scheduler has executed log maintenance. */
-    get lastMaintenanceCycleDate() {
-        return this.#data.logMaintenanceHistory?.length > 0 ? new Date( this.#data.logMaintenanceHistory[ this.#data.logMaintenanceHistory.length - 1 ].timestamp ) : null;
+    /**
+     * When the last scheduled log backup was due, or when the schedule was last
+     * changed.  Older versions only kept this in the history, where a scheduled
+     * backup is an entry with a cron schedule.
+     *
+     * @type {Date | null}
+     */
+    get lastScheduledLogBackup() {
+        const last = this.#data.lastScheduledLogBackup
+            ?? this.logMaintenanceHistory.findLast( entry => /^[\d*]/.test( entry.logSchedule ?? '' ) )?.timestamp;
+        return last != null ? new Date( last ) : null;
+    }
+    set lastScheduledLogBackup( val ) {
+        this.#data.lastScheduledLogBackup = val?.toISOString() ?? null;
+        this.storeDataFile( this.#data );
     }
 
     /** @type {boolean} */
@@ -642,8 +660,8 @@ class UserPreferencesStore extends Store {
     /**
      * Adds a new log maintenance history event.
      * 
-     * @param {Date} timestamp The timestamp of the log.
-     * @param {string} logSchedule The event's cron schedule.
+     * @param {Date} timestamp When the backup ended.
+     * @param {string} logSchedule What started the backup: its cron schedule, or a description.
      * @param {boolean} success True if the backup succeeded.
      */
     addLogMaintenanceHistory( timestamp, logSchedule, success ) {

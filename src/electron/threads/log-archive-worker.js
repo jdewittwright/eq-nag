@@ -8,7 +8,7 @@
 // Job:            { jobId, archives: [ { source, entryName, output } ] }
 // Messages sent:  { type: 'progress', jobId, source, percent, label }
 //                 { type: 'log', level, message }
-//                 { type: 'archived', jobId, source, output, bytes }
+//                 { type: 'archived', jobId, source, output, bytes, sourceBytes }
 //                 { type: 'archiveFailed', jobId, source, error }
 //                 { type: 'done', jobId }
 
@@ -102,7 +102,7 @@ function checkZip( zipPath, entryName, expected ) {
  * checked, and only then given its final name. On failure, nothing is left
  * behind, and an existing file is never replaced.
  *
- * @returns {Promise<number>} The size of the zip in bytes.
+ * @returns {Promise<{ bytes: number, sourceBytes: number }>} The size of the zip, and of what was read from the source.
  *
  * @param {{ source: string, entryName: string, output: string }} item What to archive, and where.
  * @param {(fraction: number) => void} onProgress Called with how much of the source has been read, from 0 to 1.
@@ -126,7 +126,7 @@ async function archiveOne( item, onProgress ) {
         }
         await fsp.rename( tempPath, output );
 
-        return ( await fsp.stat( output ) ).size;
+        return { bytes: ( await fsp.stat( output ) ).size, sourceBytes: read.size };
 
     } catch ( error ) {
         await fsp.rm( tempPath, { force: true } ).catch( () => { } );
@@ -162,9 +162,9 @@ async function runJob( job, send ) {
             progress( 0, true );
             send( { type: 'log', level: 'info', message: `Archiving ${item.source} to ${item.output}` } );
 
-            const bytes = await archiveOne( item, fraction => progress( fraction, false ) );
+            const { bytes, sourceBytes } = await archiveOne( item, fraction => progress( fraction, false ) );
 
-            send( { type: 'archived', jobId, source: item.source, output: item.output, bytes } );
+            send( { type: 'archived', jobId, source: item.source, output: item.output, bytes, sourceBytes } );
             send( { type: 'log', level: 'info', message: `Archived ${item.source} to ${item.output} (${bytes} bytes)` } );
 
         } catch ( error ) {

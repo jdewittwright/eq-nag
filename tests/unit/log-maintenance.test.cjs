@@ -1,0 +1,303 @@
+// Tests for deciding which logs to back up, renaming them out of the way, and
+// picking up what earlier runs left behind.
+// Everything happens in a temporary folder. The worker's code runs in this
+// process instead of a utilityProcess, and Electron is replaced with a small stub.
+const Module = require( 'module' );
+const { EventEmitter } = require( 'events' );
+const fs = require( 'fs' );
+const os = require( 'os' );
+const path = require( 'path' );
+
+const { check, finish, abort } = require( '../lib/report.cjs' );
+
+const appDir = path.resolve( __dirname, '../..' );
+const tmp = fs.mkdtempSync( path.join( os.tmpdir(), 'nag-log-maintenance-' ) );
+
+const electronStub = {
+    app: { getPath: () => tmp, whenReady: () => new Promise( () => { } ) },
+    ipcMain: { on() { }, once() { }, handle() { } },
+    dialog: {},
+};
+const quiet = { info() { }, warn() { }, error() { } };
+const load = Module._load;
+Module._load = function ( r, ...a ) {
+    if ( r === 'electron' ) return electronStub;
+    if ( r === 'electron-log' ) return quiet;
+    return load.call( this, r, ...a );
+};
+
+const AdmZip = require( path.join( appDir, 'node_modules/adm-zip' ) );
+const { runJob } = require( path.join( appDir, 'src/electron/threads/log-archive-worker.js' ) );
+const { LogArchiver } = require( path.join( appDir, 'src/electron/log-archiver.js' ) );
+const { LogMaintenance, pendingLogPath, parseRenamedLog } = require( path.join( appDir, 'src/electron/log-maintenance.js' ) );
+const { logBackupSchedule, lastScheduledTime } = require( path.join( appDir, 'src/electron/utilities/log-schedule.js' ) );
+const UserPreferencesStore = require( path.join( appDir, 'src/electron/data/user-preferences.js' ) );
+
+const mb = 1024 * 1024;
+const bySize = maxLogFileSizeMb => ( { enableLogFileMaintenance: true, maintenancePlan: 0, maxLogFileSizeMb } );
+const bySchedule = ( dayOfWeek, hour = 12 ) => ( { enableLogFileMaintenance: true, maintenancePlan: 1, maxLogFileSizeMb: 50, logSchedule: { second: 0, minute: 0, hour, dayOfWeek } } );
+const off = { enableLogFileMaintenance: false, maintenancePlan: 0, maxLogFileSizeMb: 1 };
+const seconds = date => Math.floor( date.getTime() / 1000 );
+
+// Monday, 30 November 2026, 1 PM.
+const monday = new Date( 2026, 10, 30, 13, 0, 0 );
+
+/** Runs the worker's code in this process, in place of utilityProcess.fork. */
+const fork = hooks => () => {
+    const child = new EventEmitter();
+    let exited = false;
+    child.kill = () => {
+        if ( !exited ) {
+            exited = true;
+            setImmediate( () => child.emit( 'exit', 0 ) );
+        }
+    };
+    child.postMessage = ( { job } ) => {
+        hooks.jobs.push( job );
+        runJob( job, message => {
+            if ( message.type === 'archived' ) hooks.onArchived?.( message );
+            setImmediate( () => !exited && child.emit( 'message', message ) );
+        } );
+    };
+    setImmediate( () => child.emit( 'spawn' ) );
+    return child;
+};
+
+let count = 0;
+
+/** A Logs folder with the named logs, and a LogMaintenance that looks after them. */
+const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = monday } = {} ) => {
+    const dir = path.join( tmp, `logs-${++count}` );
+    fs.mkdirSync( dir );
+    const file = name => path.join( dir, name );
+    for ( const [ name, content ] of Object.entries( { ...logs, ...unwatched } ) ) {
+        fs.writeFileSync( file( name ), typeof content === 'number' ? Buffer.alloc( content, 'x' ) : content );
+    }
+
+    const t = { dir, file, now, jobs: [], history: [], renamed: [], watched: Object.keys( logs ).map( file ) };
+    t.preferences = {
+        logMaintenanceRules: rules,
+        lastScheduledLogBackup: last,
+        everquestInstallFolder: null,
+        addLogMaintenanceHistory: ( timestamp, trigger, success ) => t.history.push( { timestamp, trigger, success } ),
+    };
+    t.maintenance = new LogMaintenance( {
+        preferences: t.preferences,
+        archiver: new LogArchiver( { log: quiet, fork: fork( t ) } ),
+        getLogFiles: () => t.watched,
+        onRenamed: logFile => t.renamed.push( logFile ),
+        log: quiet,
+        now: () => t.now,
+    } );
+    t.files = () => fs.readdirSync( dir ).sort().join( ' ' );
+    t.zipText = name => {
+        const entries = new AdmZip( file( name ) ).getEntries();
+        return `${entries.map( e => e.entryName ).join()}:${entries[ 0 ].getData().toString()}`;
+    };
+    return t;
+};
+
+( async () => {
+
+    const at = seconds( monday );
+
+    // --== Names ==--
+    const names = setUp();
+    const greggs = names.file( 'eqlog_Greggs_frostreaver.txt' );
+    check( 'A log is renamed to a pending file in its own folder', pendingLogPath( greggs, monday ) === names.file( `eqlog_Greggs_frostreaver_${at}_pending.txt` ) );
+    fs.writeFileSync( names.file( `eqlog_Greggs_frostreaver_${at}_pending.txt` ), 'an earlier run' );
+    check( 'A pending file is never replaced by another', pendingLogPath( greggs, monday ) === names.file( `eqlog_Greggs_frostreaver_${at}_pending-2.txt` ) );
+
+    const original = name => parseRenamedLog( name )?.entryName;
+    check( 'A pending file gives back the log\'s name', original( `eqlog_Greggs_frostreaver_${at}_pending.txt` ) === 'eqlog_Greggs_frostreaver.txt' );
+    check( 'A numbered pending file gives back the log\'s name', original( `eqlog_Greggs_frostreaver_${at}_pending-2.txt` ) === 'eqlog_Greggs_frostreaver.txt' );
+    check( 'A pending Quarm log gives back the log\'s name', original( `eqlog_Greggs_pq.proj_${at}_pending.txt` ) === 'eqlog_Greggs_pq.proj.txt' );
+    check( 'A pending file gives the time it was renamed', parseRenamedLog( `eqlog_Greggs_frostreaver_${at}_pending.txt` ).date.getTime() === at * 1000 );
+    check( 'An old archive_ file gives back the log\'s name', original( 'archive_eqlog_Greggs_frostreaver.txt' ) === 'eqlog_Greggs_frostreaver.txt' );
+    check( 'A log isn\'t a renamed log', original( 'eqlog_Greggs_frostreaver.txt' ) === undefined );
+    check( 'A copy from the old scheduled backup isn\'t picked up', original( '-20261127_41761056archive_eqlog_Greggs_frostreaver.txt' ) === undefined );
+
+    // --== Back up now ==--
+    let t = setUp( {
+        logs: { 'eqlog_A_x.txt': 'log a', 'eqlog_B_x.txt': 'log b', 'eqlog_Empty_x.txt': '' },
+        unwatched: { 'eqlog_Other_x.txt': 'not in Nag', 'LogArchive.zip': 'old archive' },
+    } );
+    t.watched.push( t.file( 'eqlog_Missing_x.txt' ), t.file( 'EQLOG_A_X.TXT' ), null );
+    let run = t.maintenance.backUpNow();
+    check( 'A run counts as busy straight away', t.maintenance.isBusy );
+    let r = await run;
+    check( 'Back up now archives every watched log that isn\'t empty', r.archived.length === 2 && r.failed.length === 0, JSON.stringify( r.failed ) );
+    check( 'Nag doesn\'t create the new logs, and leaves everything else alone', t.files() === [ 'LogArchive.zip', `eqlog_A_x_${at}_archived.zip`, `eqlog_B_x_${at}_archived.zip`, 'eqlog_Empty_x.txt', 'eqlog_Other_x.txt' ].sort().join( ' ' ), t.files() );
+    check( 'The zip holds the log under its original name', t.zipText( `eqlog_A_x_${at}_archived.zip` ) === 'eqlog_A_x.txt:log a' );
+    check( 'The watchers are told which logs were renamed', t.renamed.length === 2 && t.renamed[ 0 ] === t.file( 'eqlog_A_x.txt' ) );
+    check( 'The run is in the history', t.history.length === 1 && t.history[ 0 ].success && t.history[ 0 ].trigger === 'Backup now' );
+    check( 'Afterwards it isn\'t busy', !t.maintenance.isBusy );
+
+    r = await t.maintenance.backUpNow();
+    check( 'With nothing to archive, no worker starts and nothing is recorded', r.archived.length === 0 && r.failed.length === 0 && t.jobs.length === 1 && t.history.length === 1 );
+
+    // EverQuest writes again before the second run's turn.
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'first' } } );
+    t.onArchived = () => { fs.writeFileSync( t.file( 'eqlog_A_x.txt' ), 'second' ); t.onArchived = null; };
+    await Promise.all( [ t.maintenance.backUpNow(), t.maintenance.backUpNow() ] );
+    check( 'Runs wait their turn, and the same second gives two zips', t.jobs.length === 2 && t.zipText( `eqlog_A_x_${at}_archived.zip` ).endsWith( ':first' ) && t.zipText( `eqlog_A_x_${at}_archived-2.zip` ).endsWith( ':second' ), t.files() );
+
+    // --== By size ==--
+    t = setUp( { rules: bySize( 1 ), logs: { 'eqlog_Big_x.txt': mb + 1, 'eqlog_Also_x.txt': mb + 2, 'eqlog_Small_x.txt': mb } } );
+    check( 'A log at the limit isn\'t due', t.maintenance.checkSize( t.file( 'eqlog_Small_x.txt' ), mb ) === null );
+    run = t.maintenance.checkSize( t.file( 'eqlog_Big_x.txt' ), mb + 1 );
+    check( 'A log over the limit starts a run, without the EverQuest folder being set', run !== null );
+    check( 'Another log over the limit doesn\'t start a second run', t.maintenance.checkSize( t.file( 'eqlog_Also_x.txt' ), mb + 2 ) === null );
+    r = await run;
+    check( 'The run archives every log over the limit', r.archived.length === 2 && fs.existsSync( t.file( 'eqlog_Small_x.txt' ) ) );
+    check( 'The next log over the limit starts a run again', ( await t.maintenance.checkSize( t.file( 'eqlog_Big_x.txt' ), mb + 1 ) )?.archived.length === 0 );
+
+    t = setUp( { rules: { ...bySize( 1 ), enableLogFileMaintenance: false }, logs: { 'eqlog_Big_x.txt': 2 * mb } } );
+    check( 'With maintenance off, size doesn\'t matter', t.maintenance.checkSize( t.file( 'eqlog_Big_x.txt' ), 2 * mb ) === null );
+    t = setUp( { rules: { ...bySchedule( [ 1 ] ), maxLogFileSizeMb: 1 }, logs: { 'eqlog_Big_x.txt': 2 * mb } } );
+    check( 'On a schedule, size doesn\'t start a run', t.maintenance.checkSize( t.file( 'eqlog_Big_x.txt' ), 2 * mb ) === null );
+
+    // --== Schedule ==--
+    check( 'The schedule covers the selected days', logBackupSchedule( bySchedule( [ 1, 4 ] ) ) === '0 0 12 * * 1,4', logBackupSchedule( bySchedule( [ 1, 4 ] ) ) );
+    check( 'No selected days means no schedule', logBackupSchedule( bySchedule( [] ) ) === null );
+    check( 'Sunday alone is a schedule', logBackupSchedule( bySchedule( 0 ) ) === '0 0 12 * * 0' );
+    check( 'A range of days is a schedule', logBackupSchedule( bySchedule( { start: 1, end: 3 } ) ) === '0 0 12 * * 1,2,3' );
+    check( 'By size, there\'s no schedule', logBackupSchedule( bySize( 50 ) ) === null );
+    check( 'The last scheduled time is the latest one that has passed', lastScheduledTime( '0 0 12 * * 1', monday ).getTime() === new Date( 2026, 10, 30, 12 ).getTime() );
+
+    const weekAgo = new Date( 2026, 10, 23, 12 );
+    const noon = new Date( 2026, 10, 30, 12 );
+    t = setUp( { rules: bySchedule( [ 1 ] ), last: weekAgo, now: new Date( 2026, 10, 30, 11, 59 ), logs: { 'eqlog_Big_x.txt': 2 * mb, 'eqlog_Small_x.txt': 2 * mb - 1 } } );
+    check( 'Before the scheduled time, nothing is due', t.maintenance.checkSchedule() === null );
+    t.now = new Date( 2026, 10, 30, 12, 0, 20 );
+    r = await t.maintenance.checkSchedule();
+    check( 'At the scheduled time, logs of 2 MB or more are archived', r?.archived.length === 1 && path.basename( r.archived[ 0 ].output ).startsWith( 'eqlog_Big_x_' ) && fs.existsSync( t.file( 'eqlog_Small_x.txt' ) ) );
+    check( 'The scheduled time is remembered', t.preferences.lastScheduledLogBackup.getTime() === noon.getTime() );
+    check( 'It only runs once', t.maintenance.checkSchedule() === null );
+
+    t = setUp( { rules: bySchedule( [ 1 ] ), logs: { 'eqlog_Big_x.txt': 3 * mb } } );
+    check( 'Without an earlier run, nothing has been missed', t.maintenance.checkSchedule() === null && t.preferences.lastScheduledLogBackup === monday );
+
+    // --== Startup ==--
+    t = setUp( { rules: bySchedule( [ 0, 1, 2, 3, 4, 5, 6 ] ), last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb }, unwatched: { 'eqlog_Gone_x_1795910400_pending.txt': 'left' } } );
+    r = await t.maintenance.runStartup();
+    check( 'A week of missed times means one run, which also picks up leftovers', r.archived.length === 2 && t.history.length === 1 && t.maintenance.checkSchedule() === null );
+
+    const old = new Date( 2026, 8, 1, 10, 0, 0 );
+    t = setUp( {
+        rules: off,
+        logs: { 'eqlog_A_x.txt': 'current' },
+        unwatched: {
+            'eqlog_A_x_1795910400_pending.txt': 'from a failed run',
+            'archive_eqlog_B_x.txt': 'from an old version',
+            'eqlog_A_x_1795910400_archived.zip.partial': 'half written',
+            'notes_1795910400_pending.txt': 'not a log',
+            'archive_eqlog_my notes.txt': 'not a log either',
+            '-20261127_41761056archive_eqlog_A_x.txt': 'a copy',
+        },
+    } );
+    fs.utimesSync( t.file( 'archive_eqlog_B_x.txt' ), old, old );
+    r = await t.maintenance.runStartup();
+    check( 'At startup, leftovers are archived even with maintenance off', r.archived.length === 2 && r.failed.length === 0, JSON.stringify( r.failed ) );
+    check( 'A leftover\'s zip has the time it was renamed', t.zipText( 'eqlog_A_x_1795910400_archived.zip' ) === 'eqlog_A_x.txt:from a failed run' );
+    check( 'An old leftover\'s zip has the time it was last written', t.zipText( `eqlog_B_x_${seconds( old )}_archived.zip` ) === 'eqlog_B_x.txt:from an old version' );
+    check( 'Only leftovers and their half-written zips are removed', t.files() === [ '-20261127_41761056archive_eqlog_A_x.txt', 'archive_eqlog_my notes.txt', 'eqlog_A_x.txt', 'eqlog_A_x_1795910400_archived.zip', `eqlog_B_x_${seconds( old )}_archived.zip`, 'notes_1795910400_pending.txt' ].sort().join( ' ' ), t.files() );
+
+    t = setUp( { rules: bySize( 1 ), logs: { 'eqlog_Big_x.txt': 2 * mb, 'eqlog_Small_x.txt': 10 } } );
+    r = await t.maintenance.runStartup();
+    check( 'At startup, logs over the size limit are archived', r.archived.length === 1 && fs.existsSync( t.file( 'eqlog_Small_x.txt' ) ) );
+
+    // --== Failures ==--
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'keep me' } } );
+    t.preferences.everquestInstallFolder = path.join( tmp, 'blocked' );
+    fs.mkdirSync( t.preferences.everquestInstallFolder );
+    // A file where the Logs folder should be, so no zip can be written.
+    fs.writeFileSync( path.join( t.preferences.everquestInstallFolder, 'Logs' ), '' );
+    r = await t.maintenance.backUpNow();
+    const pending = `eqlog_A_x_${at}_pending.txt`;
+    check( 'If archiving fails, the pending file is kept', r.failed.length === 1 && fs.readFileSync( t.file( pending ), 'utf-8' ) === 'keep me' );
+    check( 'The failure is in the history', t.history.length === 1 && t.history[ 0 ].success === false );
+    t.preferences.everquestInstallFolder = null;
+    fs.writeFileSync( t.file( 'eqlog_A_x.txt' ), 'newer' );
+    t.now = new Date( monday.getTime() + 5000 );
+    r = await t.maintenance.backUpNow();
+    check( 'The next run archives it too', r.archived.length === 2 && t.zipText( `eqlog_A_x_${at}_archived.zip` ).endsWith( ':keep me' ) && t.zipText( `eqlog_A_x_${at + 5}_archived.zip` ).endsWith( ':newer' ) && !fs.existsSync( t.file( pending ) ) );
+
+    // A program that keeps the log open carries on writing to the renamed file.
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'one' } } );
+    t.onArchived = message => fs.appendFileSync( message.source, ' two' );
+    r = await t.maintenance.backUpNow();
+    check( 'A pending file that\'s still being written to is kept', r.failed.length === 1 && r.archived.length === 0 && fs.readFileSync( t.file( pending ), 'utf-8' ) === 'one two' );
+
+    // Renames that another program blocks.
+    const rename = fs.promises.rename;
+    const block = times => {
+        let tries = 0;
+        fs.promises.rename = async ( from, to ) => {
+            if ( /_pending/.test( to ) && tries++ < times ) {
+                throw Object.assign( new Error( 'EBUSY: resource busy or locked' ), { code: 'EBUSY' } );
+            }
+            return rename( from, to );
+        };
+        return () => tries;
+    };
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'busy' } } );
+    block( 2 );
+    r = await t.maintenance.backUpNow();
+    check( 'A rename that\'s blocked for a moment is tried again', r.archived.length === 1 );
+
+    t = setUp( { rules: bySize( 1 ), logs: { 'eqlog_A_x.txt': 2 * mb, 'eqlog_B_x.txt': 2 * mb } } );
+    const tries = block( 5 );
+    r = await t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb );
+    check( 'A log that can\'t be renamed is left alone and reported', tries() === 6 && r.failed.length === 1 && r.failed[ 0 ].source === t.file( 'eqlog_A_x.txt' ) && fs.statSync( t.file( 'eqlog_A_x.txt' ) ).size === 2 * mb );
+    check( 'The other logs are still archived', r.archived.length === 1 );
+    check( 'The size check doesn\'t try it again straight away', t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb ) === null );
+    t.now = new Date( monday.getTime() + 11 * 60 * 1000 );
+    check( 'It\'s tried again later', ( await t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb ) )?.archived.length === 1 );
+    fs.promises.rename = rename;
+
+    // A pending file that can't be deleted isn't archived twice.
+    const rm = fs.promises.rm;
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'stuck' } } );
+    fs.promises.rm = async ( file, options ) => {
+        if ( /_pending/.test( file ) ) throw Object.assign( new Error( 'EPERM' ), { code: 'EPERM' } );
+        return rm( file, options );
+    };
+    r = await t.maintenance.backUpNow();
+    check( 'A pending file that can\'t be deleted isn\'t a failed backup', r.archived.length === 1 && r.failed.length === 0 && fs.existsSync( t.file( pending ) ) );
+    fs.promises.rm = rm;
+    r = await t.maintenance.backUpNow();
+    check( 'The next run deletes it without archiving it again', r.archived.length === 0 && t.files() === `eqlog_A_x_${at}_archived.zip`, t.files() );
+
+    // --== Stopping ==--
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'a' } } );
+    run = t.maintenance.backUpNow();
+    t.maintenance.stop();
+    r = await run;
+    check( 'A run that hasn\'t started when Nag closes doesn\'t touch the logs', r.archived.length === 0 && t.files() === 'eqlog_A_x.txt' );
+
+    // --== Settings ==--
+    const save = data => fs.writeFileSync( path.join( tmp, 'user-preferences.json' ), JSON.stringify( data ) );
+    const entry = ( timestamp, logSchedule ) => ( { timestamp: timestamp.toISOString(), logSchedule, success: true } );
+    save( { logMaintenanceRules: bySchedule( [ 1 ] ), logMaintenanceHistory: [ entry( weekAgo, '0 0 12 * * 1' ), entry( noon, 'Backup by Size' ) ] } );
+    let preferences = new UserPreferencesStore();
+    check( 'After an update, the last scheduled run comes from the old history', preferences.lastScheduledLogBackup?.getTime() === weekAgo.getTime(), preferences.lastScheduledLogBackup );
+    preferences.logMaintenanceRules = { ...bySchedule( [ 1 ] ), maxLogFileSizeMb: 20 };
+    check( 'Saving the same schedule keeps the last run', preferences.lastScheduledLogBackup.getTime() === weekAgo.getTime() );
+    const before = Date.now();
+    preferences.logMaintenanceRules = bySchedule( [ 1 ], 9 );
+    check( 'A changed schedule counts from now', preferences.lastScheduledLogBackup.getTime() >= before );
+    preferences.lastScheduledLogBackup = noon;
+    preferences = new UserPreferencesStore();
+    check( 'The last scheduled run is saved', preferences.lastScheduledLogBackup?.getTime() === noon.getTime() );
+    preferences.logMaintenanceRules = off;
+    preferences.logMaintenanceRules = bySchedule( [ 1 ], 9 );
+    check( 'Turning the schedule back on counts from now', preferences.lastScheduledLogBackup.getTime() >= before );
+
+    fs.rmSync( tmp, { recursive: true, force: true } );
+    finish();
+
+} )().catch( error => {
+    fs.rmSync( tmp, { recursive: true, force: true } );
+    abort( error );
+} );

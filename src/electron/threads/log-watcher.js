@@ -76,7 +76,6 @@ var audioVolume = 100;
 var baseSpeakingRate = 1;
 const logParseTimer = 50;
 var changingLogFile = false;
-var backupStarted = false;
 var isDev = false;
 var enableLogging = true;
 /** @type {CharacterModel} */
@@ -315,16 +314,6 @@ function LogWatcher(character, logPosition) {
             logHistoryMgr?.clearHistory();
         } );
     
-    ipcRenderer.on( 'log:backup-started',
-        /**
-         * Handles the log:changed event.
-         * 
-         * @param {any} event The event args.
-         */
-        function ( event ) {
-            backupStarted = true;
-        } );
-
     ipcRenderer.on( 'log:changed',
         /**
          * Handles the log:changed event.

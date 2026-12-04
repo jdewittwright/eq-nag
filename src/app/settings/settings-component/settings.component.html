@@ -13,7 +13,7 @@
       </div>
       <div class="content-left" style="min-width: 560px;">
         <p>How would you like to execute log file archiving?</p>
-        <mat-radio-group [(ngModel)]="logMaintenanceRules.maintenancePlan">
+        <mat-radio-group [(ngModel)]="logMaintenanceRules.maintenancePlan" (change)="saveLogMaintenance()">
           <mat-radio-button [value]="logMaintenancePlanTypes.BySize">When a log file reaches a certain size.</mat-radio-button>
           <mat-radio-button [value]="logMaintenancePlanTypes.BySchedule">On a schedule.</mat-radio-button>
         </mat-radio-group>

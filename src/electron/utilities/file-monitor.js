@@ -12,6 +12,9 @@ const lineReadLengthLimit = 22000;
 const averageLineLength = 100;
 const maxReadSize = lineReadLengthLimit * averageLineLength;
 
+/** How often to look for a log that's missing, for example after a log backup. */
+const missingLogDelayMs = 250;
+
 let readDelayMs = 200;
 let readErrorDelayMs = 1000;
 let flushDelayMs = 1000;
@@ -261,6 +264,32 @@ class FileMonitor {
 
     
     /**
+     * Waits for the log file to exist, or for monitoring to be stopped. After a
+     * log backup the log stays missing until EverQuest writes its next line,
+     * which can be days for a character that isn't logged in.
+     *
+     * @returns {Promise<boolean>} True if the log exists, false if monitoring was stopped first.
+     */
+    async #waitForLogFileOrStop() {
+        while ( !await this.checkFile() ) {
+            if ( this.#stopMonitor ) {
+                return false;
+            }
+            await new Promise( resolve => setTimeout( resolve, missingLogDelayMs ) );
+        }
+        return true;
+    }
+
+
+
+
+
+
+
+
+
+    
+    /**
      * Stops monitoring the log file and returns the position of the last read line.
      * 
      * @returns {Promise<number>} On finished callback.
@@ -422,7 +451,32 @@ class FileMonitor {
 
         try {
 
+            /**
+             * Ends the monitoring after stopMonitoringLogFile was called.
+             */
+            const finishStop = async () => {
+                await file?.close();
+                file = null;
+                this.#monitoring = false;
+
+                if ( this.#onStopped ) {
+                    this.#onStopped( position );
+                }
+
+                resolve();
+            };
+
             let stats = await this.checkFile();
+            if ( !stats ) {
+                // There's no log yet, so once there is one, all of it is new.
+                position = 0;
+                prevLines = [];
+
+                if ( !await this.#waitForLogFileOrStop() ) {
+                    await finishStop();
+                    return;
+                }
+            }
             file = await fsp.open( this.filePath, 'r' );
 
             let emptyReadCount = 0;
@@ -521,8 +575,14 @@ class FileMonitor {
                         position = 0;
                         prevLines = [];
 
-                        await this.waitForLogFile();
+                        // Closed before waiting, so the old file isn't held open.
                         await file.close();
+                        file = null;
+
+                        if ( !await this.#waitForLogFileOrStop() ) {
+                            await finishStop();
+                            return;
+                        }
                         file = await fsp.open( this.filePath, 'r' );
 
                         setTimeout( () => parse(), readDelayMs );
@@ -610,14 +670,7 @@ class FileMonitor {
                         setTimeout( () => parse(), readDelayMs );
     
                     } else {
-                        await file.close();
-                        this.#monitoring = false;
-    
-                        if ( this.#onStopped ) {
-                            this.#onStopped( position );
-                        }
-    
-                        resolve();
+                        await finishStop();
                     }
 
                 } catch ( error ) {

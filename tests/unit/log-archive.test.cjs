@@ -15,7 +15,7 @@ const tmp = fs.mkdtempSync( path.join( os.tmpdir(), 'nag-log-archive-' ) );
 
 const AdmZip = require( path.join( appDir, 'node_modules/adm-zip' ) );
 const { runJob } = require( path.join( appDir, 'src/electron/threads/log-archive-worker.js' ) );
-const { LogArchiver, archiveEntryName, archiveOutputPath, defaultArchiveFolder } = require( path.join( appDir, 'src/electron/log-archiver.js' ) );
+const { LogArchiver, archiveOutputPath, defaultArchiveFolder } = require( path.join( appDir, 'src/electron/log-archiver.js' ) );
 
 const hash = f => crypto.createHash( 'sha1' ).update( fs.readFileSync( f ) ).digest( 'hex' );
 const quiet = { info() { }, warn() { }, error() { } };
@@ -84,9 +84,6 @@ const fakeFork = ( { crashAfter = null, started = [], live = { now: 0, most: 0 }
 ( async () => {
 
     // --== Names ==--
-    check( 'The archive_ prefix is taken off the name in the zip', archiveEntryName( 'C:\\EQ\\Logs\\archive_eqlog_Greggs_frostreaver.txt' ) === 'eqlog_Greggs_frostreaver.txt' );
-    check( 'A name without the prefix stays as it is', archiveEntryName( 'C:\\EQ\\Logs\\eqlog_Greggs_frostreaver.txt' ) === 'eqlog_Greggs_frostreaver.txt' );
-
     const named = folder( 'named' );
     const date = new Date( 1795910400 * 1000 );
     let name = archiveOutputPath( named, 'eqlog_Greggs_frostreaver.txt', date );
@@ -97,6 +94,9 @@ const fakeFork = ( { crashAfter = null, started = [], live = { now: 0, most: 0 }
     fs.writeFileSync( `${name}.partial`, 'half written' );
     name = archiveOutputPath( named, 'eqlog_Greggs_frostreaver.txt', date );
     check( 'A name with an unfinished zip gets the next number', path.basename( name ) === 'eqlog_Greggs_frostreaver_1795910400_archived-3.zip', path.basename( name ) );
+
+    name = archiveOutputPath( named, 'eqlog_Greggs_frostreaver.txt', date, { taken: new Set( [ path.join( named, 'eqlog_Greggs_frostreaver_1795910400_archived-3.zip' ) ] ) } );
+    check( 'A name given to another log in the job gets the next number', path.basename( name ) === 'eqlog_Greggs_frostreaver_1795910400_archived-4.zip', path.basename( name ) );
 
     const install = folder( 'install' );
     folder( 'install/Logs' );
@@ -122,6 +122,7 @@ const fakeFork = ( { crashAfter = null, started = [], live = { now: 0, most: 0 }
     check( 'No temporary files are left', !fs.readdirSync( good ).some( f => f.endsWith( '.partial' ) ) );
     check( 'Each log is reported as archived', sent.filter( m => m.type === 'archived' ).map( m => m.source ).join() === [ a, b ].join() );
     check( 'The reported size is the zip\'s size', sent.find( m => m.type === 'archived' ).bytes === fs.statSync( aZip ).size );
+    check( 'The size read from the log is reported', sent.find( m => m.type === 'archived' ).sourceBytes === fs.statSync( a ).size );
     check( 'Done is the last message', sent.at( -1 )?.type === 'done' && sent.at( -1 ).jobId === 'job-1' );
     check( 'Nothing failed', !sent.some( m => m.type === 'archiveFailed' ) );
     const percents = sent.filter( m => m.type === 'progress' ).map( m => m.percent );

@@ -123,6 +123,52 @@ const watch = ( logPath ) => {
     await b.monitor.stopMonitoringLogFile();
     await b.done;
 
+    // --== Missing log ==--
+    // After a backup there's no log until EverQuest writes its next line.
+    const stopped = monitor => Promise.race( [ monitor.stopMonitoringLogFile(), sleep( 2000 ).then( () => 'timed out' ) ] );
+
+    const gone = file( 'eqlog_Gonechar_testserver.txt' );
+    fs.writeFileSync( gone, said( 1, 2 ) );
+    const c = watch( gone );
+    await waitFor( () => c.got.length >= 2 );
+    fs.renameSync( gone, file( 'pending-3.txt' ) );
+    await sleep( 150 );
+    const gonePosition = await stopped( c.monitor );
+    check( 'The monitor can be stopped while the log is missing', gonePosition === 0, gonePosition );
+
+    // Chromium can limit a window's timers to one a second. Waiting for the new
+    // log shouldn't take many of them.
+    const slow = file( 'eqlog_Slowchar_testserver.txt' );
+    fs.writeFileSync( slow, said( 1, 2 ) );
+    const e = watch( slow );
+    await waitFor( () => e.got.length >= 2 );
+    const realSetTimeout = global.setTimeout;
+    fs.renameSync( slow, file( 'pending-4.txt' ) );
+    await sleep( 150 );
+    global.setTimeout = ( fn, ms, ...args ) => realSetTimeout( fn, Math.max( ms ?? 0, 1000 ), ...args );
+    await new Promise( r => realSetTimeout( r, 600 ) );
+    fs.writeFileSync( slow, said( 3, 4 ) );
+    const written = Date.now();
+    while ( e.got.length < 4 && Date.now() - written < 12000 ) await new Promise( r => realSetTimeout( r, 20 ) );
+    const took = Date.now() - written;
+    global.setTimeout = realSetTimeout;
+    check( 'A new log is picked up quickly, even with slow timers', same( numbers( e.got ), range( 1, 4 ) ) && took < 4000, `${took} ms` );
+    await stopped( e.monitor );
+
+    const late = file( 'eqlog_Latechar_testserver.txt' );
+    const d = watch( late );
+    // Longer than it takes to give up after repeated errors.
+    await sleep( 600 );
+    fs.writeFileSync( late, said( 1, 3 ) );
+    await waitFor( () => d.got.length >= 3 );
+    check( 'A log that doesn\'t exist yet is followed from its start', same( numbers( d.got ), range( 1, 3 ) ), numbers( d.got ).join( ',' ) );
+    await stopped( d.monitor );
+
+    const never = watch( file( 'eqlog_Neverchar_testserver.txt' ) );
+    await sleep( 100 );
+    const neverPosition = await stopped( never.monitor );
+    check( 'The monitor can be stopped before the log exists', neverPosition === 0, neverPosition );
+
     try { fs.rmSync( tmp, { recursive: true, force: true } ); } catch { }
     finish();
 

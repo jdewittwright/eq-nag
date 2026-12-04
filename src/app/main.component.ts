@@ -194,7 +194,7 @@ export class MainComponent implements OnInit {
         this.ipcService.onQuitFalure().subscribe( data => {
             if ( data.code === 'backup' ) {
                 this.dialogService.showQuestionDialog( 'Archive in Progress',
-                    [ 'There is an archive in progress', 'Ending the application may corrupt your archive file.' ],
+                    [ 'There is an archive in progress', 'If you close Nag now, the remaining logs are archived the next time it starts.' ],
                     [
                         {
                             question: [ 'Wait for the archive process to complete.' ],
@@ -222,7 +222,7 @@ export class MainComponent implements OnInit {
                         //     cssClass: '',
                         // },
                         {
-                            question: [ 'Close Nag immediately, without waiting to stop the archive process.', new ColoredString( 'This ~~may~~ corrupt your archive file.', '#f0c669', true ) ],
+                            question: [ 'Close Nag immediately, without waiting for the archive process.' ],
                             buttonText: 'Close Immediately',
                             action: () => this.quitApp( true ),
                             cssClass: 'color-orange',

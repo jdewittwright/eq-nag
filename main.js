@@ -47,17 +47,13 @@ import { registerWindowIpc } from "./src/electron/window-ipc.js";
 import {
   IpcMessage,
   Progress,
-  ScheduledTask,
-  LogMaintenanceRules,
   Version,
-  WinInfo,
-  LogMaintenancePlanTypes
+  WinInfo
 } from "./src/electron/data/models/common.js";
 
 import { LogFileLocation } from "./src/electron/data/log-file-location.js";
 import * as VerifiedPlayersStore from "./src/electron/data/verified-players.js";
 
-import cronParser from "cron-parser";
 import { DateUtilities } from "./src/electron/utilities/dates.js";
 import CombatDatabase from "./src/electron/data/combat-database.js";
 import activeWindow from "active-win";
@@ -900,12 +896,13 @@ ipcMain.on( 'console:command',
             if ( commands[ 0 ] === 'log' ) {
                 if ( commands.length > 1 ) {
                     if ( commands[ 1 ] === 'backup' ) {
-                        try {
-                            await logBootstrap.backupLogFiles();
-                            event.sender.send( 'console:success', { label: 'Backup Event', message: 'Log backup completed successfully.', timestamp: new Date() } );
-                        } catch ( error ) {
-                            log.error( error );
-                            event.sender.send( 'console:error', { label: 'Backup Event', message: 'Log backup failed.', timestamp: new Date(), payload: error } );
+                        const { archived, failed } = await logBootstrap.backUpLogsNow();
+                        if ( failed.length > 0 ) {
+                            event.sender.send( 'console:error', { label: 'Backup Event', message: `Log backup failed for ${failed.length} of ${archived.length + failed.length} logs.`, timestamp: new Date(), payload: failed } );
+                        } else if ( archived.length > 0 ) {
+                            event.sender.send( 'console:success', { label: 'Backup Event', message: `Log backup completed successfully. Logs archived: ${archived.length}.`, timestamp: new Date() } );
+                        } else {
+                            event.sender.send( 'console:success', { label: 'Backup Event', message: 'There are no logs to back up.', timestamp: new Date() } );
                         }
                     }
                 }
@@ -980,53 +977,6 @@ ipcMain.on( 'cache:clear',
 var mainWindowRef = new ForwardRef( () => mainWindow ? mainWindow : null );
 var logBootstrapRef = new ForwardRef( () => logBootstrap ? logBootstrap : null );
 
-/**
- * Executes the scheduled backup.
- * 
- * @param {Date} intervalDate The interval date.
- * @param {LogMaintenanceRules} rules The log maintenance rules.
- * @param {string} cronSchedule The log cron schedule.
- */
-const executeScheduledLogMaintenance = async ( intervalDate, rules, cronSchedule ) => {
-    
-    try {
-        await logBootstrap.backupLogFiles();
-        userPreferences.addLogMaintenanceHistory( intervalDate, cronSchedule, true );
-
-    } catch ( error ) {
-        log.error( error );
-        // Recorded as failed, so the scheduler waits for the next scheduled
-        // time instead of trying again every minute. Logs that weren't
-        // archived are left as they are.
-        userPreferences.addLogMaintenanceHistory( intervalDate, cronSchedule, false );
-
-    }
-
-}
-
-const scheduler = async () => {
-    if ( userPreferences.logMaintenanceRules?.enableLogFileMaintenance === true && userPreferences.logMaintenanceRules?.logSchedule != null && userPreferences.logMaintenanceRules.maintenancePlan === LogMaintenancePlanTypes.BySchedule && !logBootstrap.isBackupProcessing ) {
-        const logSchedule = Object.assign( new ScheduledTask(), userPreferences.logMaintenanceRules.logSchedule );
-        const lastMaintained = userPreferences.lastMaintenanceCycleDate;
-        var interval = cronParser.parseExpression( logSchedule.toCronSchedule() );
-
-        if ( interval.hasPrev() ) {
-            var prevInterval = interval.prev().toDate();
-            
-            if ( lastMaintained == null || lastMaintained.getTime() < prevInterval.getTime() ) {
-                // Time to execute a backup!
-                executeScheduledLogMaintenance( prevInterval, userPreferences.logMaintenanceRules, logSchedule.toCronSchedule() );
-            }
-            
-        }
-
-    }
-
-    setTimeout( () => {
-        scheduler();
-    }, 1000 * 60 );
-};
-
 app.whenReady().then( () => {
 
     registerWindowIpc();
@@ -1057,10 +1007,6 @@ app.whenReady().then( () => {
         characterDatabase.removeFromDisabledTriggers( trigger.triggerId );
         sendTick( true );
     } );
-
-    setTimeout( () => {
-        scheduler();
-    }, 1000 );
 } );
 
 /** @type {Electron.WebContents[]} */

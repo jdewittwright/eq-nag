@@ -43,9 +43,6 @@ let recordEncounters = false;
 /** @type {DpsMeterSettings} */
 let dpsMeterSettings = new DpsMeterSettings();
 
-/** @type {boolean} */
-let backupStarted = false;
-
 /** @type {string} */
 let logFilePath = null;
 /** @type {number} */
@@ -501,14 +498,6 @@ function CombatWatcher() {
 
         } );
     
-    ipcRenderer.on( 'log:backup-started',
-        /**
-         * @param {Electron.IpcRendererEvent} event The event args.
-         */
-        function ( event ) {
-            backupStarted = true;
-        } );
-
     ipcRenderer.on( 'log:changed',
         /**
          * Handles the log:changed event.
@@ -563,8 +552,9 @@ function CombatWatcher() {
          */
         async ( event, data ) => {
             if ( simStoppedFileMonitor ) {
-                let logStats = await fs.promises.stat( logFilePath );
-                await startParsingLogFile( logFilePath, logStats ? logStats.size : Number.MAX_SAFE_INTEGER );
+                // The log is missing after a backup, until EverQuest writes its next line.
+                let logStats = await fs.promises.stat( logFilePath ).catch( () => null );
+                await startParsingLogFile( logFilePath, logStats?.size ?? 0 );
                 startDpsTracking();
             }
         } );

@@ -236,7 +236,6 @@ const LogMaintenancePlanTypes = {
     BySchedule: 1,
 }
 
-const ArchiveFilePrefix = 'archive_';
 
 class UserPreferencesStoreModel {
     /** @type {Record<string, string>} */
@@ -255,6 +254,8 @@ class UserPreferencesStoreModel {
     logMaintenanceRules;
     /** @type {LogMaintenanceHistory[]} */
     logMaintenanceHistory;
+    /** @type {string} When the last scheduled log backup was due, or when the schedule was last changed. */
+    lastScheduledLogBackup;
     /** @type {DpsMeterSettings} */
     dpsMeterSettings;
     /** @type {number} */
@@ -444,7 +445,6 @@ module.exports = {
     ScheduledTask,
     LogMaintenancePlanTypes, 
     LogMaintenanceRules, 
-    ArchiveFilePrefix, 
     LogMaintenanceHistory, 
     Version, 
     UserPreferencesStoreModel, 

@@ -182,8 +182,7 @@ const hash = f => crypto.createHash( 'sha1' ).update( fs.readFileSync( f ) ).dig
     electronStub.BrowserWindow = class {}; electronStub.screen = {};
     const LogBootstrap = require( path.join( appDir, 'src/electron/log-bootstrap.js' ) );
     const bootstrap = new LogBootstrap();
-    let result = 'resolved'; await bootstrap.backupLogFiles( {}, 0 ).catch( e => { result = `rejected: ${e}`; } );
-    check( 'A backup with no log files finishes without an error', result === 'resolved', result );
+    check( 'Nag can close before the log watchers have started', bootstrap.isBackupProcessing === false );
 
     fs.rmSync( tmp, { recursive: true, force: true } );
     finish();
