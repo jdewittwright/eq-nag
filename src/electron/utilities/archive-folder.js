@@ -3,6 +3,9 @@
 const fsp = require( 'fs' ).promises;
 const path = require( 'path' );
 
+/** How long a folder can take to answer. A network drive that's gone can take very long. */
+const answerTimeoutMs = 60 * 1000;
+
 /**
  * @typedef {object} ArchiveFolderCheck
  * @property {'ok' | 'missing' | 'invalid'} status Missing means the folder doesn't exist, and could be created.
@@ -32,9 +35,30 @@ function cleanFolderPath( folder ) {
  * @param {unknown} folder The full path of the folder.
  * @param {object} [options]
  * @param {boolean} [options.create] Creates the folder if it doesn't exist.
+ * @param {number} [options.timeoutMs] How long the folder can take to answer.
  */
-async function checkArchiveFolder( folder, { create = false } = {} ) {
+async function checkArchiveFolder( folder, { create = false, timeoutMs = answerTimeoutMs } = {} ) {
     const cleaned = cleanFolderPath( folder );
+    let timer;
+    const timeout = new Promise( resolve => {
+        timer = setTimeout( () => resolve( { status: 'invalid', folder: cleaned, error: `The folder ${cleaned} isn't responding.` } ), timeoutMs );
+    } );
+    try {
+        return await Promise.race( [ checkCleanedFolder( cleaned, create ), timeout ] );
+    } finally {
+        clearTimeout( timer );
+    }
+}
+
+/**
+ * Does the checks for checkArchiveFolder.
+ *
+ * @returns {Promise<ArchiveFolderCheck>} It never rejects.
+ *
+ * @param {string} cleaned The folder's path, tidied up.
+ * @param {boolean} create Creates the folder if it doesn't exist.
+ */
+async function checkCleanedFolder( cleaned, create ) {
 
     // Without a drive or a server, the path would depend on where Nag was started.
     if ( !/^([a-z]:\\|\\\\[^\\]+\\[^\\]+)/i.test( cleaned ) ) {

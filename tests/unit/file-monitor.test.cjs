@@ -155,6 +155,49 @@ const watch = ( logPath ) => {
     check( 'A new log is picked up quickly, even with slow timers', same( numbers( e.got ), range( 1, 4 ) ) && took < 4000, `${took} ms` );
     await stopped( e.monitor );
 
+    // --== The same log comes back ==--
+    // Its old lines mustn't fire their triggers again.
+    const back = file( 'eqlog_Backchar_testserver.txt' );
+    fs.writeFileSync( back, said( 1, 5 ) );
+    const f = watch( back );
+    await waitFor( () => f.got.length >= 5 );
+    fs.renameSync( back, file( 'away.txt' ) );
+    await sleep( 400 );
+    fs.appendFileSync( file( 'away.txt' ), said( 6, 7 ) );
+    fs.renameSync( file( 'away.txt' ), back );
+    await waitFor( () => f.got.length >= 7 );
+    fs.appendFileSync( back, said( 8, 8 ) );
+    await waitFor( () => f.got.length >= 8 );
+    await sleep( 150 );
+    check( 'A log that goes missing and comes back carries on where it was', same( numbers( f.got ), range( 1, 8 ) ), numbers( f.got ).join( ',' ) );
+
+    // Windows can't say anything about the log for a moment.
+    const realStat = fs.promises.stat;
+    const failStat = code => fs.promises.stat = ( p, ...rest ) => p === back ? Promise.reject( Object.assign( new Error( code ), { code } ) ) : realStat( p, ...rest );
+    failStat( 'EBUSY' );
+    await sleep( 150 );
+    fs.promises.stat = realStat;
+    fs.appendFileSync( back, said( 9, 9 ) );
+    await waitFor( () => f.got.length >= 9 );
+    await sleep( 150 );
+    check( 'A log that\'s busy for a moment isn\'t read again', same( numbers( f.got ), range( 1, 9 ) ), numbers( f.got ).join( ',' ) );
+
+    // A different log takes its place while it's missing.
+    failStat( 'ENOENT' );
+    await sleep( 400 );
+    fs.unlinkSync( back );
+    fs.writeFileSync( back, said( 10, 30 ) );
+    fs.promises.stat = realStat;
+    await waitFor( () => f.got.length >= 30 );
+    await sleep( 150 );
+    check( 'A different log in its place is followed from its start, even if it\'s longer', same( numbers( f.got ), range( 1, 30 ) ), numbers( f.got ).join( ',' ) );
+
+    failStat( 'EBUSY' );
+    await sleep( 100 );
+    const busyPosition = await stopped( f.monitor );
+    fs.promises.stat = realStat;
+    check( 'The monitor can be stopped while the log is busy', busyPosition === fs.statSync( back ).size, busyPosition );
+
     const late = file( 'eqlog_Latechar_testserver.txt' );
     const d = watch( late );
     // Longer than it takes to give up after repeated errors.

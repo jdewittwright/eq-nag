@@ -263,6 +263,11 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     fs.writeFileSync( aFile, 'x' );
     check( 'A file isn\'t a folder', await statusOf( aFile ) === 'invalid' && await statusOf( aFile, { create: true } ) === 'invalid' );
     check( 'Only full paths are accepted', ( await Promise.all( [ 'Logs', '..\\Logs', '\\Logs', 'C:Logs', '', null, {} ].map( f => statusOf( f ) ) ) ).every( status => status === 'invalid' ) );
+    const stat = fs.promises.stat;
+    fs.promises.stat = () => new Promise( () => { } );
+    const silent = await checkArchiveFolder( zips, { timeoutMs: 100 } );
+    fs.promises.stat = stat;
+    check( 'A folder that doesn\'t answer is refused', silent.status === 'invalid' && /isn't responding/.test( silent.error ) );
     const writeFile = fs.promises.writeFile;
     fs.promises.writeFile = async () => { throw Object.assign( new Error( 'EPERM: operation not permitted' ), { code: 'EPERM' } ); };
     check( 'A folder that can\'t be written to is refused', await statusOf( zips ) === 'invalid' );
@@ -273,6 +278,10 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     t.onArchived = message => fs.appendFileSync( message.source, ' two' );
     r = await t.maintenance.backUpNow();
     check( 'A pending file that\'s still being written to is kept', r.failed.length === 1 && r.archived.length === 0 && fs.readFileSync( t.file( pending ), 'utf-8' ) === 'one two' );
+    check( 'Its incomplete zip is removed', t.files() === pending, t.files() );
+    t.onArchived = null;
+    r = await t.maintenance.backUpNow();
+    check( 'The next run archives all of it, in one zip', r.archived.length === 1 && t.files() === `eqlog_A_x_${at}_archived.zip` && t.zipText( `eqlog_A_x_${at}_archived.zip` ).endsWith( ':one two' ), t.files() );
 
     // Renames that another program blocks.
     const rename = fs.promises.rename;
@@ -280,7 +289,8 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
         let tries = 0;
         fs.promises.rename = async ( from, to ) => {
             if ( /_pending/.test( to ) && tries++ < times ) {
-                throw Object.assign( new Error( 'EBUSY: resource busy or locked' ), { code: 'EBUSY' } );
+                // Windows's message has both names in it.
+                throw Object.assign( new Error( `EBUSY: resource busy or locked, rename '${from}' -> '${to}'` ), { code: 'EBUSY' } );
             }
             return rename( from, to );
         };
@@ -297,7 +307,12 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     check( 'A log that can\'t be renamed is left alone and reported', tries() === 6 && r.failed.length === 1 && r.failed[ 0 ].source === t.file( 'eqlog_A_x.txt' ) && fs.statSync( t.file( 'eqlog_A_x.txt' ) ).size === 2 * mb );
     check( 'The other logs are still archived', r.archived.length === 1 );
     check( 'The size check doesn\'t try it again straight away', t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb ) === null );
+    const firstProblem = r.failed[ 0 ].error;
+    block( 5 );
     t.now = new Date( monday.getTime() + 11 * 60 * 1000 );
+    r = await t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb );
+    check( 'The same problem gives the same error, so the history shows it once', r.failed[ 0 ].error === firstProblem && firstProblem.includes( 'EBUSY' ), `${firstProblem} | ${r.failed[ 0 ].error}` );
+    t.now = new Date( monday.getTime() + 22 * 60 * 1000 );
     check( 'It\'s tried again later', ( await t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb ) )?.archived.length === 1 );
     fs.promises.rename = rename;
 

@@ -71,6 +71,12 @@ function archiveOutputPath( folder, entryName, date = new Date(), { taken = new 
 
 
 
+/**
+ * How long the worker can go without reporting anything before it counts as
+ * stuck, for example because a network drive stopped answering.
+ */
+const defaultStallMs = 5 * 60 * 1000;
+
 class LogArchiver {
 
     /** @type {{ job: { jobId: string, archives: ArchiveItem[] }, resolve: (result: ArchiveResult) => void }[]} */
@@ -92,14 +98,18 @@ class LogArchiver {
     /** @type {typeof Electron.utilityProcess.fork} */
     #fork;
 
+    #stallMs = defaultStallMs;
+
     /**
      * @param {object} options
      * @param {boolean} [options.isDev] Lets a debugger attach to the worker (port 9231).
      * @param {(progress: { completePercent: number, label: string }) => void} [options.onProgress] Receives progress for the main window.
      * @param {{ info: Function, warn: Function, error: Function }} [options.log] Where the worker's log messages go.
      * @param {typeof Electron.utilityProcess.fork} [options.fork] Starts the worker. Tests pass their own.
+     * @param {number} [options.stallMs] How long the worker can go without reporting anything.
      */
-    constructor( { isDev = false, onProgress = () => { }, log = console, fork } = {} ) {
+    constructor( { isDev = false, onProgress = () => { }, log = console, fork, stallMs = defaultStallMs } = {} ) {
+        this.#stallMs = stallMs;
         this.#isDev = isDev === true;
         this.#onProgress = onProgress;
         this.#log = log;
@@ -181,6 +191,27 @@ class LogArchiver {
             const result = { archived: [], failed: [] };
             const reported = new Set();
             let finished = false;
+            let settled = false;
+
+            /** Ends the job. Logs the worker didn't report count as failed, with this error. */
+            const settle = error => {
+                if ( settled ) {
+                    return;
+                }
+                settled = true;
+                clearInterval( stallTimer );
+                if ( this.#child === child ) {
+                    this.#child = null;
+                }
+
+                for ( const item of job.archives ) {
+                    if ( !reported.has( item.source ) ) {
+                        result.failed.push( { source: item.source, error } );
+                    }
+                }
+
+                resolve( result );
+            };
 
             const child = this.#fork( workerPath, [], {
                 serviceName: 'EQ Nag log archive',
@@ -189,15 +220,30 @@ class LogArchiver {
             } );
             this.#child = child;
 
+            // Counts short waits instead of using one long one, so the time the
+            // computer was asleep doesn't count.
+            const stallChecks = 10;
+            let quietChecks = 0;
+            const stallTimer = setInterval( () => {
+                if ( ++quietChecks >= stallChecks ) {
+                    this.#log.error( 'LogArchiver > The archive process stopped responding.' );
+                    child.kill();
+                    // Not left to the exit event: Windows can't end a process
+                    // while it's waiting for a drive.
+                    settle( 'The archive process stopped responding. The archive folder may be unavailable.' );
+                }
+            }, this.#stallMs / stallChecks );
+
             child.stdout?.on( 'data', data => this.#log.info( `LogArchiver > ${`${data}`.trimEnd()}` ) );
             child.stderr?.on( 'data', data => this.#log.error( `LogArchiver > ${`${data}`.trimEnd()}` ) );
 
             child.on( 'spawn', () => child.postMessage( { type: 'job', job } ) );
 
             child.on( 'message', message => {
-                if ( message?.jobId != null && message.jobId !== job.jobId ) {
+                if ( settled || ( message?.jobId != null && message.jobId !== job.jobId ) ) {
                     return;
                 }
+                quietChecks = 0;
 
                 switch ( message?.type ) {
                     case 'progress':
@@ -221,20 +267,7 @@ class LogArchiver {
                 }
             } );
 
-            child.on( 'exit', code => {
-                this.#child = null;
-
-                for ( const item of job.archives ) {
-                    if ( !reported.has( item.source ) ) {
-                        result.failed.push( {
-                            source: item.source,
-                            error: finished ? 'The archive process gave no result for this log.' : `The archive process stopped (exit code ${code}).`,
-                        } );
-                    }
-                }
-
-                resolve( result );
-            } );
+            child.on( 'exit', code => settle( finished ? 'The archive process gave no result for this log.' : `The archive process stopped (exit code ${code}).` ) );
 
             child.on( 'error', error => this.#log.error( 'LogArchiver > The archive process failed.', error ) );
         } );

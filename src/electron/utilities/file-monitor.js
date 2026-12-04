@@ -38,6 +38,8 @@ class FileMonitor {
     #readErrorCount = 0;
     #monitoring = false;
     #stopMonitor = false;
+    /** @type {{ ino: bigint, dev: bigint } | null} The file that was last opened, to recognize it if it goes missing and comes back. */
+    #openedFile = null;
     /** @type {(position: number) => void} */
     #onStopped = null;
 
@@ -200,8 +202,9 @@ class FileMonitor {
         try {
             pathStats = await fsp.stat( this.filePath, { bigint: true } );
         } catch ( error ) {
-            // The log is missing, so it was renamed or deleted.
-            return true;
+            // If the log is missing, it was renamed or deleted. Any other error,
+            // such as the file being busy, says nothing about that.
+            return error?.code === 'ENOENT';
         }
 
         if ( !pathStats.isFile() ) {
@@ -218,6 +221,36 @@ class FileMonitor {
         }
 
         return pathStats.ino !== openStats.ino || pathStats.dev !== openStats.dev;
+    }
+
+
+
+
+
+
+
+
+
+
+    /**
+     * Checks whether a file that was just opened is the one that was open before.
+     * A log can go missing and come back, for example on a network drive.
+     *
+     * @returns {Promise<'same' | 'different' | 'unknown'>}
+     *
+     * @param {fs.promises.FileHandle} file The file that was just opened.
+     * @param {number} position How far the earlier file was read. A shorter file is a different one.
+     */
+    async #compareWithLastOpened( file, position ) {
+        const { ino, dev, size } = await file.stat( { bigint: true } );
+        const last = this.#openedFile;
+        this.#openedFile = { ino, dev };
+
+        // Some file systems don't give files an ID.
+        if ( last === null || last.ino === 0n || ino === 0n ) {
+            return 'unknown';
+        }
+        return ino === last.ino && dev === last.dev && size >= BigInt( position ) ? 'same' : 'different';
     }
 
 
@@ -466,18 +499,39 @@ class FileMonitor {
                 resolve();
             };
 
-            let stats = await this.checkFile();
-            if ( !stats ) {
-                // There's no log yet, so once there is one, all of it is new.
-                position = 0;
-                prevLines = [];
+            /**
+             * Opens the log, after waiting for it if it's missing. A new log is
+             * read from its start. The same log carries on where it was.
+             *
+             * @returns {Promise<boolean>} False if monitoring was stopped first.
+             *
+             * @param {boolean} [wasReplaced] True if the log is already known to be missing or different.
+             */
+            const openLog = async ( wasReplaced = false ) => {
+                const wasMissing = wasReplaced || !await this.checkFile();
 
-                if ( !await this.#waitForLogFileOrStop() ) {
+                if ( wasMissing && !await this.#waitForLogFileOrStop() ) {
+                    // Whoever carries on from here later will find a new log.
+                    position = 0;
+                    prevLines = [];
                     await finishStop();
-                    return;
+                    return false;
                 }
+
+                file = await fsp.open( this.filePath, 'r' );
+
+                const compared = await this.#compareWithLastOpened( file, position );
+                if ( compared === 'different' || ( compared === 'unknown' && wasMissing ) ) {
+                    position = 0;
+                    prevLines = [];
+                }
+                return true;
+            };
+
+            let stats;
+            if ( !await openLog() ) {
+                return;
             }
-            file = await fsp.open( this.filePath, 'r' );
 
             let emptyReadCount = 0;
             let readCount = 0;
@@ -570,20 +624,13 @@ class FileMonitor {
                         await finishOldFile();
                         sendLog( `File Monitor > ${this.filePath} was replaced, waiting for the new log file.` );
 
-                        // Reset before opening, so a retry after an error also
-                        // starts the new log from its start.
-                        position = 0;
-                        prevLines = [];
-
                         // Closed before waiting, so the old file isn't held open.
                         await file.close();
                         file = null;
 
-                        if ( !await this.#waitForLogFileOrStop() ) {
-                            await finishStop();
+                        if ( !await openLog( true ) ) {
                             return;
                         }
-                        file = await fsp.open( this.filePath, 'r' );
 
                         setTimeout( () => parse(), readDelayMs );
                         return;
@@ -596,7 +643,12 @@ class FileMonitor {
                 stats = await this.checkFile();
 
                 if ( !stats ) {
-                    // The log went missing since the check above; the next check handles it.
+                    // The log went missing since the check above, or can't be
+                    // checked right now; the next check handles it.
+                    if ( this.#stopMonitor ) {
+                        await finishStop();
+                        return;
+                    }
                     setTimeout( () => parse(), readDelayMs );
                     return;
                 }
@@ -730,6 +782,8 @@ class FileMonitor {
                 return;
             } else {
                 this.#monitoring = true;
+                // The start position belongs to the log that's there now.
+                this.#openedFile = null;
             }
 
             let resolver = ( value ) => {

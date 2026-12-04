@@ -39,6 +39,17 @@ const failureWaitMs = 10 * 60 * 1000;
 
 const sleep = ms => new Promise( resolve => setTimeout( resolve, ms ) );
 
+/**
+ * Says why a log couldn't be renamed. Windows's own message has the new name in
+ * it, which is different every time, and the history shows repeats as one entry.
+ *
+ * @param {any} error The error.
+ */
+function renameProblem( error ) {
+    const reason = [ 'EBUSY', 'EPERM', 'EACCES' ].includes( error?.code ) ? 'Another program may be using it' : 'Windows reported an error';
+    return `The log couldn't be renamed. ${reason} (${error?.code ?? error?.message ?? error}).`;
+}
+
 /** @param {string} file A path, which Windows compares without regard to case. */
 const pathKey = file => path.resolve( file ).toLowerCase();
 
@@ -403,7 +414,8 @@ class LogMaintenance {
             } catch ( error ) {
                 if ( error?.code !== 'ENOENT' ) {
                     this.#retryAfter.set( pathKey( logFile ), this.#now().getTime() + failureWaitMs );
-                    this.#fail( result, logFile, `The log couldn't be renamed: ${error?.message ?? error}` );
+                    this.#log.error( 'LogMaintenance > The rename failed.', error );
+                    this.#fail( result, logFile, renameProblem( error ) );
                 }
             }
         }
@@ -563,6 +575,8 @@ class LogMaintenance {
             const size = ( await fsp.stat( item.source ).catch( () => null ) )?.size;
             if ( size != null && size !== item.sourceBytes ) {
                 this.#fail( result, item.source, 'The log was still being written to while it was archived.' );
+                // The next run archives the whole log, so this zip isn't needed.
+                await fsp.rm( item.output, { force: true } ).catch( error => this.#log.error( `LogMaintenance > Could not delete ${item.output}`, error ) );
                 continue;
             }
 

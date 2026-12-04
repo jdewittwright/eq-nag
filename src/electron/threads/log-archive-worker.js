@@ -18,10 +18,13 @@ const path = require( 'path' );
 const zlib = require( 'zlib' );
 const { Transform } = require( 'stream' );
 const archiver = require( 'archiver' );
-const AdmZip = require( 'adm-zip' );
+const { readBackZip } = require( '../utilities/zip-reader' );
 
 /** The shortest time between progress messages, in milliseconds. */
 const progressInterval = 250;
+
+/** How much of a log's progress is writing the zip. The rest is reading it back. */
+const writeShare = 0.7;
 
 /**
  * Writes one zip holding one entry, through a temporary file.
@@ -78,21 +81,41 @@ function writeZip( source, entryName, tempPath, onRead ) {
 }
 
 /**
- * Checks that the zip holds exactly the one entry, with the size and checksum
- * of what was read from the source.
+ * Asks Windows to write everything it still holds of a file to the disk, so a
+ * power cut can't take the zip after the log is deleted.
+ *
+ * @param {string} file The full path of the file.
+ */
+async function flushToDisk( file ) {
+    const handle = await fsp.open( file, 'r+' );
+    try {
+        await handle.sync();
+    } catch ( error ) {
+        // Some network drives can't do this.
+        if ( ![ 'EINVAL', 'ENOSYS', 'ENOTSUP', 'EPERM' ].includes( error?.code ) ) {
+            throw error;
+        }
+    } finally {
+        await handle.close();
+    }
+}
+
+/**
+ * Checks that the zip holds exactly the one entry, by unpacking it and comparing
+ * it with what was read from the source.
  *
  * @param {string} zipPath The zip to check.
  * @param {string} entryName The name the entry should have.
  * @param {{ crc: number, size: number }} expected What was read from the source.
+ * @param {(bytesRead: number) => void} onRead Called as the zip is unpacked.
  */
-function checkZip( zipPath, entryName, expected ) {
-    const entries = new AdmZip( zipPath ).getEntries();
-    const entry = entries[ 0 ];
+async function checkZip( zipPath, entryName, expected, onRead ) {
+    const found = await readBackZip( zipPath, onRead );
 
-    if ( entries.length !== 1 || entry.entryName !== entryName ) {
+    if ( found.name !== entryName ) {
         throw new Error( `The archive doesn't hold just ${entryName}: ${zipPath}` );
     }
-    if ( entry.header.size !== expected.size || ( entry.header.crc >>> 0 ) !== expected.crc ) {
+    if ( found.size !== expected.size || found.crc !== expected.crc ) {
         throw new Error( `The archive doesn't match the log it was made from: ${zipPath}` );
     }
 }
@@ -105,7 +128,7 @@ function checkZip( zipPath, entryName, expected ) {
  * @returns {Promise<{ bytes: number, sourceBytes: number }>} The size of the zip, and of what was read from the source.
  *
  * @param {{ source: string, entryName: string, output: string }} item What to archive, and where.
- * @param {(fraction: number) => void} onProgress Called with how much of the source has been read, from 0 to 1.
+ * @param {(fraction: number) => void} onProgress Called with how much of the work is done, from 0 to 1.
  */
 async function archiveOne( item, onProgress ) {
     const { source, entryName, output } = item;
@@ -118,8 +141,10 @@ async function archiveOne( item, onProgress ) {
     const total = ( await fsp.stat( source ) ).size;
 
     try {
-        const read = await writeZip( source, entryName, tempPath, bytes => onProgress( total > 0 ? Math.min( bytes / total, 1 ) : 1 ) );
-        checkZip( tempPath, entryName, read );
+        const fraction = bytes => total > 0 ? Math.min( bytes / total, 1 ) : 1;
+        const read = await writeZip( source, entryName, tempPath, bytes => onProgress( fraction( bytes ) * writeShare ) );
+        await flushToDisk( tempPath );
+        await checkZip( tempPath, entryName, read, bytes => onProgress( writeShare + fraction( bytes ) * ( 1 - writeShare ) ) );
 
         if ( fs.existsSync( output ) ) {
             throw new Error( `The archive already exists: ${output}` );

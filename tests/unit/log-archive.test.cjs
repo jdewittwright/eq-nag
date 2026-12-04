@@ -15,6 +15,8 @@ const tmp = fs.mkdtempSync( path.join( os.tmpdir(), 'nag-log-archive-' ) );
 
 const AdmZip = require( path.join( appDir, 'node_modules/adm-zip' ) );
 const { runJob } = require( path.join( appDir, 'src/electron/threads/log-archive-worker.js' ) );
+const { readBackZip } = require( path.join( appDir, 'src/electron/utilities/zip-reader.js' ) );
+const zipWriter = require( path.join( appDir, 'node_modules/archiver' ) );
 const { LogArchiver, archiveOutputPath, defaultArchiveFolder } = require( path.join( appDir, 'src/electron/log-archiver.js' ) );
 
 const hash = f => crypto.createHash( 'sha1' ).update( fs.readFileSync( f ) ).digest( 'hex' );
@@ -160,6 +162,74 @@ const fakeFork = ( { crashAfter = null, started = [], live = { now: 0, most: 0 }
     check( 'A bigger log is archived complete', fs.existsSync( eZip ) && zipText( eZip ).equals( fs.readFileSync( e ) ), `${fs.statSync( e ).size} bytes` );
     check( 'The zip is smaller than the log', fs.statSync( eZip ).size < fs.statSync( e ).size / 5, `${fs.statSync( eZip ).size} of ${fs.statSync( e ).size}` );
 
+    // --== Worker: reading the zip back ==--
+    const back = folder( 'back' );
+    const random = path.join( back, 'random.txt' );
+    fs.writeFileSync( random, crypto.randomBytes( 300000 ).toString( 'hex' ) );
+    const randomZip = path.join( back, 'random.zip' );
+    const readBack = zip => readBackZip( zip ).then( r => r, error => error.message );
+
+    await run( [ { source: random, entryName: 'r.txt', output: randomZip } ] );
+    let found = await readBack( randomZip );
+    check( 'A good zip reads back complete', found.name === 'r.txt' && found.size === 600000, JSON.stringify( found ) );
+
+    const goodZip = fs.readFileSync( randomZip );
+    const damagedZip = path.join( back, 'damaged.zip' );
+    const problems = [];
+    for ( const damage of [
+        // In the compressed data, the file list and the end of the zip.
+        b => b.fill( 0, 100000, 100800 ), b => b.fill( 0, b.length - 73, b.length - 60 ), b => b.fill( 0, b.length - 22 ),
+        // Cut off.
+        b => b.subarray( 0, b.length - 5000 ), b => b.subarray( 0, 10 ), b => b.subarray( 0, 0 ),
+    ] ) {
+        fs.writeFileSync( damagedZip, damage( Buffer.from( goodZip ) ) );
+        problems.push( await readBack( damagedZip ) );
+    }
+    check( 'A damaged or cut off zip is noticed', problems.every( p => typeof p === 'string' ), problems.join( ' | ' ) );
+
+    // Sizes of 4 GB and more are stored differently. This makes a small zip that way.
+    const writeBig = ( zip, names ) => new Promise( ( resolve, reject ) => {
+        const writer = zipWriter( 'zip', { forceZip64: true } );
+        const target = fs.createWriteStream( zip );
+        target.on( 'close', resolve );
+        writer.on( 'error', reject );
+        writer.pipe( target );
+        names.forEach( n => writer.append( fs.createReadStream( random ), { name: n } ) );
+        writer.finalize();
+    } );
+    const bigZip = path.join( back, 'zip64.zip' );
+    await writeBig( bigZip, [ 'r.txt' ] );
+    found = await readBack( bigZip );
+    check( 'A zip in the format for big files reads back complete', found.name === 'r.txt' && found.size === 600000, JSON.stringify( found ) );
+    await writeBig( bigZip, [ 'r.txt', 'other.txt' ] );
+    check( 'A zip with a second file is refused', /2 files/.test( await readBack( bigZip ) ) );
+
+    // Damage on the way to the disk, after the checksums were made.
+    const realWriteStream = fs.createWriteStream;
+    fs.createWriteStream = ( ...args ) => {
+        const stream = realWriteStream( ...args );
+        const write = stream.write.bind( stream );
+        let done = false;
+        stream.write = ( chunk, ...rest ) => {
+            if ( !done && chunk.length > 1000 ) {
+                done = true;
+                chunk = Buffer.from( chunk ).fill( 0, 100, 900 );
+            }
+            return write( chunk, ...rest );
+        };
+        return stream;
+    };
+    const lostZip = path.join( back, 'lost.zip' );
+    sent = await run( [ { source: random, entryName: 'r.txt', output: lostZip } ] );
+    fs.createWriteStream = realWriteStream;
+    check( 'A zip damaged while it was written isn\'t reported as archived', sent.some( m => m.type === 'archiveFailed' && /damaged/.test( m.error ) ) && !sent.some( m => m.type === 'archived' ) );
+    check( 'The damaged zip is removed, and the log kept', !fs.existsSync( lostZip ) && !fs.existsSync( `${lostZip}.partial` ) && fs.statSync( random ).size === 600000 );
+
+    const empty = path.join( back, 'empty.txt' );
+    fs.writeFileSync( empty, '' );
+    sent = await run( [ { source: empty, entryName: 'e.txt', output: path.join( back, 'empty.zip' ) } ] );
+    check( 'An empty log can be archived', sent.some( m => m.type === 'archived' && m.sourceBytes === 0 ), JSON.stringify( sent.find( m => m.type === 'archiveFailed' ) ) );
+
     // --== Runner ==--
     const runs = folder( 'runner' );
     const progress = [];
@@ -192,6 +262,49 @@ const fakeFork = ( { crashAfter = null, started = [], live = { now: 0, most: 0 }
     check( 'A worker that stops partway keeps what it reported', r.archived.length === 1 && r.archived[ 0 ].source === h );
     check( 'Logs it didn\'t report count as failed', r.failed.length === 1 && r.failed[ 0 ].source === i && /stopped/.test( r.failed[ 0 ].error ), JSON.stringify( r.failed ) );
     check( 'The main window is told archiving failed', progress.at( -1 )?.completePercent === 1 && progress.at( -1 ).label === 'Archiving failed' );
+
+    // A worker that reports one log, and then nothing: a network drive that
+    // stopped answering. Not even kill ends it.
+    let killed = 0;
+    let stuck;
+    const stuckFork = () => {
+        stuck = new EventEmitter();
+        stuck.kill = () => killed++;
+        stuck.postMessage = ( { job } ) => setImmediate( () => stuck.emit( 'message', { type: 'archived', jobId: job.jobId, source: h, output: 'h.zip', bytes: 1, sourceBytes: 1 } ) );
+        setImmediate( () => stuck.emit( 'spawn' ) );
+        return stuck;
+    };
+    let workers = 0;
+    archiver = new LogArchiver( { log: quiet, stallMs: 300, fork: ( ...args ) => workers++ === 0 ? stuckFork() : fakeFork()( ...args ) } );
+    const stuckJob = archiver.archive( [ { source: h, entryName: 'eqlog_H_x.txt', output: path.join( runs, 'h3.zip' ) }, { source: i, entryName: 'eqlog_I_x.txt', output: path.join( runs, 'i3.zip' ) } ] );
+    const nextJob = archiver.archive( [ { source: i, entryName: 'eqlog_I_x.txt', output: path.join( runs, 'i4.zip' ) } ] );
+    r = await Promise.race( [ stuckJob, new Promise( done => setTimeout( done, 3000 ) ) ] );
+    check( 'A stuck worker is ended, and its other logs count as failed', killed === 1 && r?.archived.length === 1 && r.failed.length === 1 && r.failed[ 0 ].source === i && /stopped responding/.test( r.failed[ 0 ].error ), JSON.stringify( r ) );
+    stuck?.emit( 'message', { type: 'archived', source: i } );
+    stuck?.emit( 'exit', 1 );
+    r = await Promise.race( [ nextJob, new Promise( done => setTimeout( done, 3000 ) ) ] );
+    check( 'The next job still runs', r?.archived.length === 1 && fs.existsSync( path.join( runs, 'i4.zip' ) ), JSON.stringify( r ) );
+
+    // A slow worker that keeps reporting isn't stuck.
+    archiver = new LogArchiver( { log: quiet, stallMs: 300, fork: () => {
+        const child = new EventEmitter();
+        child.kill = () => setImmediate( () => child.emit( 'exit', 0 ) );
+        child.postMessage = ( { job } ) => {
+            let n = 0;
+            const timer = setInterval( () => {
+                child.emit( 'message', { type: 'progress', jobId: job.jobId, percent: n / 10, label: '' } );
+                if ( ++n === 10 ) {
+                    clearInterval( timer );
+                    child.emit( 'message', { type: 'archived', jobId: job.jobId, source: h, output: 'h.zip', bytes: 1, sourceBytes: 1 } );
+                    child.emit( 'message', { type: 'done', jobId: job.jobId } );
+                }
+            }, 100 );
+        };
+        setImmediate( () => child.emit( 'spawn' ) );
+        return child;
+    } } );
+    r = await archiver.archive( [ { source: h, entryName: 'eqlog_H_x.txt', output: path.join( runs, 'h5.zip' ) } ] );
+    check( 'A slow worker that keeps reporting is left to finish', r.archived.length === 1 && r.failed.length === 0 );
 
     // A job with nothing to archive doesn't start a worker.
     const none = [];
