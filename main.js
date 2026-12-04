@@ -711,6 +711,14 @@ async function requestQuit( forceQuit, sender ) {
 
 ipcMain.on( 'app:quit', ( event, forceQuit ) => requestQuit( forceQuit, event.sender ) );
 
+ipcMain.on( 'app:quit:after-backup', async event => {
+    await logBootstrap.whenBackupDone();
+    // The user may have chosen this twice, or closed Nag in the meantime.
+    if ( !quitCalled ) {
+        await requestQuit( false, event.sender );
+    }
+} );
+
 process.on( 'exit', () => {
     !quitCalled && app.quit();
 } );

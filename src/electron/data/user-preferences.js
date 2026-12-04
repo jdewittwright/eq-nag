@@ -659,21 +659,24 @@ class UserPreferencesStore extends Store {
     /**
      * Adds a log backup to the history, and drops the oldest if there are too many.
      *
-     * @returns {boolean} False if it only repeats the latest one.
+     * @returns {boolean} False if it only repeats failures that are already in the history.
      *
      * @param {import('./models/common').LogMaintenanceHistory} entry The backup.
+     * @param {object} [options]
+     * @param {boolean} [options.isRetry] True if Nag keeps trying this backup while it fails.
      */
-    addLogMaintenanceHistory( entry ) {
+    addLogMaintenanceHistory( entry, { isRetry = false } = {} ) {
 
         const history = this.#data.logMaintenanceHistory ?? [];
 
-        // A backup by size is tried again every few minutes while it fails, for
-        // example because a network drive is disconnected. That's one entry, so it
-        // doesn't push everything else out of the history.
-        const last = history.at( -1 );
-        const repeats = entry.trigger === 'size' && last?.trigger === 'size' && entry.logs.every( l => l.error != null ) && JSON.stringify( last.logs ) === JSON.stringify( entry.logs );
+        // A backup can be tried again every few minutes while it fails, for example
+        // because a network drive is disconnected. That doesn't add an entry each
+        // time, so it doesn't push everything else out of the history. Each log is
+        // compared with its own latest entry, since logs can take turns failing.
+        const latest = entry.logs.map( log => history.findLast( e => e.logs?.some( l => l.source === log.source ) ) );
+        const repeats = isRetry && entry.logs.every( ( log, i ) => log.error != null && latest[ i ]?.logs.some( l => l.source === log.source && l.error === log.error ) );
         if ( repeats ) {
-            last.endedAt = entry.endedAt;
+            latest.forEach( e => e.endedAt = entry.endedAt );
         } else {
             history.push( entry );
         }

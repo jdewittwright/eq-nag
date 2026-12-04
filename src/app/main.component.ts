@@ -58,7 +58,6 @@ export class MainComponent implements OnInit {
     public transmitLabel: string | null = null;
     public archivePercent: number |  null = null;
     public archiveLabel: string = null;
-    public closeAfterArchive: boolean = false;
     public showingUpdateConfirmation: boolean = false;
 
     @ViewChild( 'fileSelector' ) private fileSelector: ElementRef<HTMLInputElement>;
@@ -191,10 +190,6 @@ export class MainComponent implements OnInit {
                 setTimeout( () => {
                     this.archiveLabel = null;
                     this.archivePercent = null;
-
-                    if ( this.closeAfterArchive ) {
-                        this.quitApp();
-                    }
                 }, 2500 );
             }
         } );
@@ -207,26 +202,14 @@ export class MainComponent implements OnInit {
                         {
                             question: [ 'Wait for the archive process to complete.' ],
                             buttonText: 'Close after Archiving',
-                            action: () => {
-                                if ( this.archivePercent > 0 ) {
-                                    this.closeAfterArchive = true;
-                                } else {
-                                    this.quitApp();
-                                }
-                            },
+                            action: () => this.ipcService.quitAfterBackup(),
                             cssClass: 'color-green',
                         },
                         // TODO: Add option to safely interrupt the archive process.
                         // {
                         //     question: [ 'Close Nag after the current file is archived.', 'If there are multiple files queued for archive, or a file is in the middle of archiving, those will be interrupted.', 'This will still leave the archive valid.' ],
                         //     buttonText: 'Safely Close Now',
-                        //     action: () => {
-                        //         if ( this.archivePercent > 0 ) {
-                        //             this.closeAfterArchive = true;
-                        //         } else {
-                        //             this.quitApp();
-                        //         }
-                        //     },
+                        //     action: () => { },
                         //     cssClass: '',
                         // },
                         {

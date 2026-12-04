@@ -105,6 +105,11 @@ class LogBootstrapper {
         return this.#maintenance?.isBusy === true;
     }
 
+    /** Waits until no log backup is going or waiting. */
+    async whenBackupDone() {
+        await this.#maintenance?.whenIdle();
+    }
+
     /** @type {(character: string) => void} */
     onLogWatcherWindowClosed = undefined;
 

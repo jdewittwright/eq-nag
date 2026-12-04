@@ -189,6 +189,68 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     t = setUp( { rules: bySchedule( [ 1 ] ), logs: { 'eqlog_Big_x.txt': 3 * mb } } );
     check( 'Without an earlier run, nothing has been missed', t.maintenance.checkSchedule() === null && t.preferences.lastScheduledLogBackup === monday );
 
+    // The archive folder isn't there yet, such as a network drive just after Windows starts.
+    const minutes = n => { t.now = new Date( t.now.getTime() + n * 60 * 1000 ); };
+    const late = path.join( tmp, 'late' );
+    t = setUp( { rules: { ...bySchedule( [ 1 ] ), destination: late }, last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb } } );
+    r = await t.maintenance.runStartup();
+    check( 'A scheduled backup that fails isn\'t counted as done', r.failed.length === 1 && t.preferences.lastScheduledLogBackup === weekAgo );
+    minutes( 5 );
+    check( 'It isn\'t tried again straight away', t.maintenance.checkSchedule() === null );
+    fs.mkdirSync( late );
+    minutes( 6 );
+    // Not one of the logs that failed, so it waits for the next scheduled time.
+    t.watched.push( t.file( 'eqlog_New_x.txt' ) );
+    fs.writeFileSync( t.file( 'eqlog_New_x.txt' ), Buffer.alloc( 3 * mb, 'x' ) );
+    run = t.maintenance.checkSchedule();
+    check( 'A scheduled backup that\'s running isn\'t started twice', run !== null && t.maintenance.checkSchedule() === null );
+    r = await run;
+    check( 'It\'s tried again once the folder is back, for the logs that failed', r.archived.length === 1 && r.failed.length === 0 && fs.readdirSync( late ).join().startsWith( 'eqlog_Big_x_' ) && fs.existsSync( t.file( 'eqlog_New_x.txt' ) ) );
+    minutes( 11 );
+    check( 'After that, it\'s done', t.preferences.lastScheduledLogBackup.getTime() === noon.getTime() && t.maintenance.checkSchedule() === null );
+
+    t = setUp( { rules: { ...bySchedule( [ 1 ] ), destination: path.join( tmp, 'not coming back' ) }, last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb } } );
+    let attempts = 0;
+    for ( let n = 0; n < 300; n++ ) {
+        attempts += await t.maintenance.checkSchedule() ? 1 : 0;
+        minutes( 1 );
+    }
+    check( 'A scheduled backup that keeps failing is left for the next scheduled time', attempts === 12 && t.preferences.lastScheduledLogBackup.getTime() === noon.getTime(), attempts );
+
+    t = setUp( { rules: bySchedule( [ 1 ] ), last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb } } );
+    const changed = new Date( t.now.getTime() + 1000 );
+    t.beforeJob = () => { t.preferences.lastScheduledLogBackup = changed; };
+    await t.maintenance.checkSchedule();
+    check( 'A schedule that\'s changed during a backup still counts from the change', t.preferences.lastScheduledLogBackup === changed );
+
+    t = setUp( { rules: bySchedule( [ 1 ] ), last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb } } );
+    t.beforeJob = () => t.maintenance.stop();
+    await t.maintenance.checkSchedule();
+    check( 'Closing Nag during a scheduled backup leaves it due', t.preferences.lastScheduledLogBackup === weekAgo );
+
+    t = setUp( { rules: bySchedule( [ 1 ] ), last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb } } );
+    const { watched } = t;
+    Object.defineProperty( t, 'watched', { configurable: true, get: () => { throw new Error( 'Oops.' ); } } );
+    r = await t.maintenance.checkSchedule();
+    Object.defineProperty( t, 'watched', { value: watched } );
+    minutes( 11 );
+    check( 'A scheduled backup that stopped is tried again for every log', r.failed[ 0 ].error === 'Oops.' && ( await t.maintenance.checkSchedule() )?.archived.length === 1 );
+
+    // --== Waiting for backups ==--
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'a', 'eqlog_B_x.txt': 'b' } } );
+    let ended = 0;
+    t.maintenance.backUpNow().then( () => ended++ );
+    const idle = t.maintenance.whenIdle().then( () => ended );
+    // Started while waiting, so it's waited for too.
+    t.onArchived = () => { t.onArchived = null; fs.writeFileSync( t.file( 'eqlog_A_x.txt' ), 'more' ); t.maintenance.backUpNow().then( () => ended++ ); };
+    check( 'Nag can wait until every backup is done', await idle === 2 && !t.maintenance.isBusy, ended );
+    t = setUp( { rules: { ...off, destination: path.join( tmp, 'nowhere' ) }, logs: { 'eqlog_A_x.txt': 'a' } } );
+    t.maintenance.backUpNow();
+    await t.maintenance.whenIdle();
+    check( 'That includes one that never gets to archiving', t.jobs.length === 0 && t.history.length === 1 );
+    await t.maintenance.whenIdle();
+    check( 'With no backup running, there\'s no wait', !t.maintenance.isBusy );
+
     // --== Startup ==--
     t = setUp( { rules: bySchedule( [ 0, 1, 2, 3, 4, 5, 6 ] ), last: weekAgo, logs: { 'eqlog_Big_x.txt': 3 * mb }, unwatched: { 'eqlog_Gone_x_1795910400_pending.txt': 'left' } } );
     r = await t.maintenance.runStartup();
@@ -399,11 +461,11 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     }
     let history = new UserPreferencesStore().logMaintenanceHistory;
     check( 'The last 50 backups are kept', history.length === 50 && history[ 0 ].startedAt === backup( 6 ).startedAt && history[ 49 ].startedAt === backup( 55 ).startedAt );
-    const isNew = [ 60, 61, 62 ].map( n => preferences.addLogMaintenanceHistory( backup( n, 'size', 'unplugged' ) ) );
+    const isNew = [ 60, 61, 62 ].map( n => preferences.addLogMaintenanceHistory( backup( n, 'size', 'unplugged' ), { isRetry: true } ) );
     check( 'Only the first of the same failures is new', isNew.join() === 'true,false,false', isNew.join() );
     history = new UserPreferencesStore().logMaintenanceHistory;
     check( 'The same failure by size, over and over, is one entry', history.length === 50 && history[ 49 ].startedAt === backup( 60 ).startedAt && history[ 49 ].endedAt === backup( 62 ).endedAt && history[ 48 ].trigger === 'now' );
-    preferences.addLogMaintenanceHistory( backup( 63, 'size', 'full' ) );
+    preferences.addLogMaintenanceHistory( backup( 63, 'size', 'full' ), { isRetry: true } );
     preferences.addLogMaintenanceHistory( backup( 64, 'now', 'full' ) );
     preferences.addLogMaintenanceHistory( backup( 65, 'now', 'full' ) );
     check( 'Other failures have their own entries', preferences.logMaintenanceHistory.slice( -4 ).map( b => b.startedAt ).join() === [ 60, 63, 64, 65 ].map( n => backup( n ).startedAt ).join() );
@@ -418,6 +480,38 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
         t.now = new Date( t.now.getTime() + 11 * 60 * 1000 );
     }
     check( 'The same failure over and over gives one notification', notices.length === 1, notices.length );
+
+    // Two logs that reach the limit at different times, so they take turns failing.
+    const keepTrying = async ( rules, trigger ) => {
+        t = setUp( { logs: { 'eqlog_B_x.txt': 3 * mb, 'eqlog_C_x.txt': 3 * mb } } );
+        save( { version: 13, logMaintenanceRules: { ...rules, destination: path.join( tmp, 'never there' ) }, lastScheduledLogBackup: weekAgo.toISOString() } );
+        const store = new UserPreferencesStore();
+        const told = [];
+        const watched = [ t.watched[ 0 ] ];
+        const maintenance = new LogMaintenance( { preferences: store, archiver: new LogArchiver( { log: quiet, fork: fork( t ) } ), getLogFiles: () => watched, onFailed: entry => told.push( entry ), log: quiet, now: () => t.now } );
+        for ( let n = 0; n < 60; n++ ) {
+            if ( n === 3 ) watched.push( t.watched[ 1 ] );
+            await trigger( maintenance, watched );
+            minutes( 1 );
+        }
+        return { told, store, maintenance, watched };
+    };
+    let kept2 = await keepTrying( bySize( 1 ), async ( m, watched ) => { for ( const log of watched ) await m.checkSize( log, 3 * mb ); } );
+    check( 'Logs that take turns failing give one notification each', kept2.told.length === 2 && kept2.store.logMaintenanceHistory.length === 2, `${kept2.told.length} notifications, ${kept2.store.logMaintenanceHistory.length} entries` );
+
+    // It works again, and then fails again.
+    const never = path.join( tmp, 'never there' );
+    fs.mkdirSync( never );
+    minutes( 11 );
+    await kept2.maintenance.checkSize( kept2.watched[ 0 ], 3 * mb );
+    fs.rmSync( never, { recursive: true } );
+    fs.writeFileSync( kept2.watched[ 0 ], Buffer.alloc( 3 * mb, 'x' ) );
+    minutes( 11 );
+    await kept2.maintenance.checkSize( kept2.watched[ 0 ], 3 * mb );
+    check( 'A failure after a backup that worked gives a new notification', kept2.told.length === 3, kept2.told.length );
+
+    kept2 = await keepTrying( bySchedule( [ 1 ] ), m => m.checkSchedule() );
+    check( 'A scheduled backup that\'s tried again gives one notification', kept2.told.length === 1 && kept2.store.logMaintenanceHistory.length === 1, `${kept2.told.length} notifications` );
 
     fs.rmSync( tmp, { recursive: true, force: true } );
     finish();

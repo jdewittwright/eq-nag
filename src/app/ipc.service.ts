@@ -783,6 +783,13 @@ export class IpcService {
         window.api.ipc.send( 'app:quit', forceQuit === true ? true : false );
     }
 
+    /**
+     * Quits Nag as soon as no log backup is running.
+     */
+    public quitAfterBackup(): void {
+        window.api.ipc.send( 'app:quit:after-backup' );
+    }
+
     public minimizeApp(): void {
         window.api.ipc.send( 'app:minimize' );
     }

@@ -8,6 +8,7 @@ const fsp = fs.promises;
 const zlib = require( 'zlib' );
 const { Writable } = require( 'stream' );
 const { pipeline } = require( 'stream/promises' );
+const { withRetries } = require( './retry' );
 
 const endSignature = 0x06054b50;
 const zip64LocatorSignature = 0x07064b50;
@@ -135,7 +136,7 @@ async function readOnlyEntry( file ) {
  * @param {(bytesRead: number) => void} [onRead] Called as the file is unpacked, with how much has been.
  */
 async function readBackZip( zipPath, onRead = () => { } ) {
-    const file = await fsp.open( zipPath, 'r' );
+    const file = await withRetries( () => fsp.open( zipPath, 'r' ) );
     try {
         const entry = await readOnlyEntry( file );
 

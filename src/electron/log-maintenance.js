@@ -19,6 +19,7 @@ const { archiveOutputPath, defaultArchiveFolder } = require( './log-archiver' );
 const { checkArchiveFolder, cleanFolderPath } = require( './utilities/archive-folder' );
 const { parseLogFileName } = require( './utilities/log-file-names' );
 const { logBackupSchedule, lastScheduledTime } = require( './utilities/log-schedule' );
+const { withRetries } = require( './utilities/retry' );
 
 const bytesPerMb = 1024 * 1024;
 
@@ -31,13 +32,11 @@ const startupDelayMs = 5 * 1000;
 /** How often the schedule is checked. */
 const scheduleCheckMs = 60 * 1000;
 
-/** How long to wait before each new try when another program has the file open. */
-const retryDelaysMs = [ 100, 250, 500, 1000 ];
-
-/** How long a log that couldn't be backed up is left alone by the size check, which runs every few seconds. */
+/** How long to wait before a log that couldn't be backed up is tried again. */
 const failureWaitMs = 10 * 60 * 1000;
 
-const sleep = ms => new Promise( resolve => setTimeout( resolve, ms ) );
+/** How often a scheduled backup is tried, before it's left for the next scheduled time. With the wait, that's about two hours. */
+const scheduledTries = 12;
 
 /**
  * Says why a log couldn't be renamed. Windows's own message has the new name in
@@ -52,28 +51,6 @@ function renameProblem( error ) {
 
 /** @param {string} file A path, which Windows compares without regard to case. */
 const pathKey = file => path.resolve( file ).toLowerCase();
-
-/**
- * Runs a file operation, trying again if another program has the file open in a
- * way that blocks it.
- *
- * @template T
- * @returns {Promise<T>}
- * @param {() => Promise<T>} operation The file operation.
- */
-async function withRetries( operation ) {
-    for ( const delay of retryDelaysMs ) {
-        try {
-            return await operation();
-        } catch ( error ) {
-            if ( ![ 'EBUSY', 'EPERM', 'EACCES' ].includes( error?.code ) ) {
-                throw error;
-            }
-        }
-        await sleep( delay );
-    }
-    return await operation();
-}
 
 /**
  * The path to rename a log to before it's archived. It's in the same folder, so
@@ -185,6 +162,11 @@ class LogMaintenance {
 
     #runCount = 0;
     #sizeRunQueued = false;
+    #scheduledRunQueued = false;
+
+    /** @type {{ due: number, tries: number, retryAt: number, logs: Set<string> | null } | null} The scheduled backup that failed, and the logs it failed for. Without logs, the whole run stopped. */
+    #failedSchedule = null;
+
     #stopped = false;
 
     /** @type {Map<string, number>} When the size check may try again, for logs that couldn't be backed up. */
@@ -221,6 +203,13 @@ class LogMaintenance {
     /** True while a run is going or waiting. */
     get isBusy() {
         return this.#runCount > 0;
+    }
+
+    /** Waits until no run is going or waiting. */
+    async whenIdle() {
+        while ( this.isBusy ) {
+            await this.#lastRun;
+        }
     }
 
     /**
@@ -279,19 +268,21 @@ class LogMaintenance {
         }
 
         this.#sizeRunQueued = true;
-        return this.#queueRun( 'size', ( size, file ) => this.#isOverSizeLimit( size ) && !this.#isWaitingToRetry( file ) )
+        return this.#queueRun( 'size', ( size, file ) => this.#isOverSizeLimit( size ) && !this.#isWaitingToRetry( file ), true )
             .finally( () => this.#sizeRunQueued = false );
     }
 
     /**
-     * Starts a run if a scheduled time has passed since the last one.
+     * Starts a run if a scheduled time has passed since the last one. A run that
+     * fails is tried again for a while, since a network drive may only be gone
+     * for a moment, such as when Windows has just started.
      *
      * @returns {Promise<ArchiveResult> | null} The run, or null if none was started.
      */
     checkSchedule() {
         try {
             const schedule = logBackupSchedule( this.#preferences.logMaintenanceRules );
-            if ( schedule == null || this.#stopped ) {
+            if ( schedule == null || this.#stopped || this.#scheduledRunQueued ) {
                 return null;
             }
 
@@ -307,14 +298,52 @@ class LogMaintenance {
                 return null;
             }
 
-            // Saved before the run, so a run that fails waits for the next
-            // scheduled time instead of being tried again every minute.
-            this.#preferences.lastScheduledLogBackup = due;
-            return this.#queueRun( 'schedule', size => size >= scheduledMinimumBytes );
+            const retry = this.#failedSchedule?.due === due.getTime() ? this.#failedSchedule : null;
+            if ( retry && this.#now().getTime() < retry.retryAt ) {
+                return null;
+            }
+
+            this.#scheduledRunQueued = true;
+            return this.#queueRun( 'schedule', ( size, file ) => size >= scheduledMinimumBytes && ( !retry?.logs || retry.logs.has( pathKey( file ) ) ), retry != null )
+                .then( result => {
+                    this.#finishScheduledRun( due, ( retry?.tries ?? 0 ) + 1, result );
+                    return result;
+                } )
+                .finally( () => this.#scheduledRunQueued = false );
 
         } catch ( error ) {
             this.#log.error( 'LogMaintenance > Could not check the backup schedule.', error );
             return null;
+        }
+    }
+
+    /**
+     * Saves that a scheduled backup is done, or when to try it again.
+     *
+     * @param {Date} due The scheduled time.
+     * @param {number} tries How often it was tried.
+     * @param {ArchiveResult} result Which logs were archived, and which weren't.
+     */
+    #finishScheduledRun( due, tries, { failed } ) {
+        if ( this.#stopped ) {
+            // If Nag was closed before it was done, the next start does the rest.
+            return;
+        }
+
+        if ( failed.length > 0 && tries < scheduledTries ) {
+            const logs = failed.every( f => f.source ) ? new Set( failed.map( f => pathKey( f.source ) ) ) : null;
+            this.#failedSchedule = { due: due.getTime(), tries, retryAt: this.#now().getTime() + failureWaitMs, logs };
+            return;
+        }
+
+        this.#failedSchedule = null;
+        try {
+            // The schedule may have been changed during the run, which counts from then.
+            if ( !( this.#preferences.lastScheduledLogBackup?.getTime() > due.getTime() ) ) {
+                this.#preferences.lastScheduledLogBackup = due;
+            }
+        } catch ( error ) {
+            this.#log.error( 'LogMaintenance > Could not save the last scheduled backup.', error );
         }
     }
 
@@ -340,8 +369,9 @@ class LogMaintenance {
      *
      * @param {LogMaintenanceHistory['trigger']} trigger What started the run.
      * @param {(size: number, logFile: string) => boolean} isDue Whether to archive a log that isn't empty.
+     * @param {boolean} [isRetry] True if this may only repeat a failure the user knows about.
      */
-    #queueRun( trigger, isDue ) {
+    #queueRun( trigger, isDue, isRetry = false ) {
         this.#runCount++;
 
         const run = this.#lastRun.then( async () => {
@@ -363,7 +393,7 @@ class LogMaintenance {
                 const entry = historyEntry( trigger, startedAt, this.#now(), result );
                 let isNew = true;
                 try {
-                    isNew = this.#preferences.addLogMaintenanceHistory( entry ) !== false;
+                    isNew = this.#preferences.addLogMaintenanceHistory( entry, { isRetry } ) !== false;
                     this.#onFinished( entry );
                 } catch ( error ) {
                     this.#log.error( 'LogMaintenance > Could not save the history.', error );

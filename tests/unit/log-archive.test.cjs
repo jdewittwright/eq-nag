@@ -230,6 +230,30 @@ const fakeFork = ( { crashAfter = null, started = [], live = { now: 0, most: 0 }
     sent = await run( [ { source: empty, entryName: 'e.txt', output: path.join( back, 'empty.zip' ) } ] );
     check( 'An empty log can be archived', sent.some( m => m.type === 'archived' && m.sourceBytes === 0 ), JSON.stringify( sent.find( m => m.type === 'archiveFailed' ) ) );
 
+    // --== Worker: other programs in the way ==--
+    const real = { rename: fs.promises.rename, open: fs.promises.open };
+    const blocked = { rename: 0, open: 0 };
+    const block = ( name, times, code = 'EPERM' ) => {
+        fs.promises[ name ] = async ( ...args ) => {
+            if ( `${args[ 0 ]}`.endsWith( '.partial' ) && blocked[ name ] < times ) {
+                blocked[ name ]++;
+                throw Object.assign( new Error( `${code}: blocked` ), { code } );
+            }
+            return real[ name ]( ...args );
+        };
+    };
+    block( 'rename', 2 );
+    block( 'open', 2, 'EBUSY' );
+    const lockedZip = path.join( back, 'locked.zip' );
+    sent = await run( [ { source: random, entryName: 'r.txt', output: lockedZip } ] );
+    check( 'A zip that\'s locked for a moment is still archived', sent.some( m => m.type === 'archived' ) && blocked.rename === 2 && blocked.open === 2 && zipText( lockedZip ).length === 600000, JSON.stringify( sent.find( m => m.type === 'archiveFailed' ) ) );
+    blocked.rename = 0;
+    block( 'rename', Infinity );
+    const stuckZip = path.join( back, 'stuck.zip' );
+    sent = await run( [ { source: random, entryName: 'r.txt', output: stuckZip } ] );
+    Object.assign( fs.promises, real );
+    check( 'A zip that stays locked fails, and leaves nothing behind', sent.some( m => m.type === 'archiveFailed' && /EPERM/.test( m.error ) ) && blocked.rename === 5 && !fs.existsSync( stuckZip ) && !fs.existsSync( `${stuckZip}.partial` ) );
+
     // --== Runner ==--
     const runs = folder( 'runner' );
     const progress = [];

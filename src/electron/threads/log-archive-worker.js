@@ -18,6 +18,7 @@ const path = require( 'path' );
 const zlib = require( 'zlib' );
 const { Transform } = require( 'stream' );
 const archiver = require( 'archiver' );
+const { withRetries } = require( '../utilities/retry' );
 const { readBackZip } = require( '../utilities/zip-reader' );
 
 /** The shortest time between progress messages, in milliseconds. */
@@ -87,7 +88,7 @@ function writeZip( source, entryName, tempPath, onRead ) {
  * @param {string} file The full path of the file.
  */
 async function flushToDisk( file ) {
-    const handle = await fsp.open( file, 'r+' );
+    const handle = await withRetries( () => fsp.open( file, 'r+' ) );
     try {
         await handle.sync();
     } catch ( error ) {
@@ -149,7 +150,7 @@ async function archiveOne( item, onProgress ) {
         if ( fs.existsSync( output ) ) {
             throw new Error( `The archive already exists: ${output}` );
         }
-        await fsp.rename( tempPath, output );
+        await withRetries( () => fsp.rename( tempPath, output ) );
 
         return { bytes: ( await fsp.stat( output ) ).size, sourceBytes: read.size };
 
