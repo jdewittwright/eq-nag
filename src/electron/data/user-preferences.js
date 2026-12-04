@@ -5,7 +5,7 @@ const path = require( 'path' );
 const fs = require( 'fs' );
 const { SharedTriggerPermissions } = require( './models/sharing-service' );
 const { FctStylesModel } = require( './models/fct' );
-const { StyleProperties, LogMaintenanceRules, LogMaintenanceHistory, UserPreferencesStoreModel } = require( './models/common' );
+const { StyleProperties, LogMaintenanceRules, UserPreferencesStoreModel } = require( './models/common' );
 const { logBackupSchedule } = require( '../utilities/log-schedule' );
 const archiver = require( 'archiver' );
 const FsUtilities = require( '../utilities/file-system' );
@@ -33,6 +33,9 @@ const possibleEqFolders = [
 
 /** @type {(() => void)[]} */
 const prefChangeListeners = [];
+
+/** How many log backups the history keeps. */
+const logMaintenanceHistoryLimit = 50;
 
 const defaultLogFileSizeMb = 100;
 const defaultLogMaintenanceDelaySeconds = 20;
@@ -470,25 +473,21 @@ class UserPreferencesStore extends Store {
         this.storeDataFile( this.#data );
     }
 
-    /** @type {Date[]} The last date the scheduler has executed log maintenance. */
+    /** @type {import('./models/common').LogMaintenanceHistory[]} The latest log backups, oldest first. */
     get logMaintenanceHistory() {
-        return this.#data.logMaintenanceHistory ? this.#data.logMaintenanceHistory : [];
-    }
-    set logMaintenanceHistory( val ) {
-        this.#data.logMaintenanceHistory = val;
-        this.storeDataFile( this.#data );
+        // Entries from before Nag kept the details have no start time. The data
+        // migration removes them.
+        return ( this.#data.logMaintenanceHistory ?? [] ).filter( entry => entry.startedAt != null );
     }
 
     /**
      * When the last scheduled log backup was due, or when the schedule was last
-     * changed.  Older versions only kept this in the history, where a scheduled
-     * backup is an entry with a cron schedule.
+     * changed.
      *
      * @type {Date | null}
      */
     get lastScheduledLogBackup() {
-        const last = this.#data.lastScheduledLogBackup
-            ?? this.logMaintenanceHistory.findLast( entry => /^[\d*]/.test( entry.logSchedule ?? '' ) )?.timestamp;
+        const last = this.#data.lastScheduledLogBackup;
         return last != null ? new Date( last ) : null;
     }
     set lastScheduledLogBackup( val ) {
@@ -658,21 +657,25 @@ class UserPreferencesStore extends Store {
 
 
     /**
-     * Adds a new log maintenance history event.
-     * 
-     * @param {Date} timestamp When the backup ended.
-     * @param {string} logSchedule What started the backup: its cron schedule, or a description.
-     * @param {boolean} success True if the backup succeeded.
+     * Adds a log backup to the history, and drops the oldest if there are too many.
+     *
+     * @param {import('./models/common').LogMaintenanceHistory} entry The backup.
      */
-    addLogMaintenanceHistory( timestamp, logSchedule, success ) {
+    addLogMaintenanceHistory( entry ) {
 
-        let d = new LogMaintenanceHistory();
-        d.timestamp = timestamp;
-        d.logSchedule = logSchedule;
-        d.success = success;
+        const history = this.#data.logMaintenanceHistory ?? [];
 
-        this.#data.logMaintenanceHistory = this.#data.logMaintenanceHistory ? this.#data.logMaintenanceHistory : [];
-        this.#data.logMaintenanceHistory.push( d );
+        // A backup by size is tried again every few minutes while it fails, for
+        // example because a network drive is disconnected. That's one entry, so it
+        // doesn't push everything else out of the history.
+        const last = history.at( -1 );
+        if ( entry.trigger === 'size' && last?.trigger === 'size' && entry.logs.every( l => l.error != null ) && JSON.stringify( last.logs ) === JSON.stringify( entry.logs ) ) {
+            last.endedAt = entry.endedAt;
+        } else {
+            history.push( entry );
+        }
+
+        this.#data.logMaintenanceHistory = history.slice( -logMaintenanceHistoryLimit );
         this.storeDataFile( this.#data );
     }
 

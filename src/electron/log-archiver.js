@@ -19,6 +19,18 @@ const workerPath = path.join( __dirname, 'threads', 'log-archive-worker.js' );
  */
 
 /**
+ * The Logs folder in the EverQuest install folder.
+ *
+ * @returns {string | null} The folder, or null if it isn't known or doesn't exist.
+ *
+ * @param {string | null | undefined} everquestInstallFolder The EverQuest install folder.
+ */
+function everquestLogsFolder( everquestInstallFolder ) {
+    const logs = everquestInstallFolder?.length > 0 ? path.join( everquestInstallFolder, 'Logs' ) : null;
+    return logs && fs.existsSync( logs ) ? logs : null;
+}
+
+/**
  * The folder a log's zip goes in when no destination is set: the EverQuest Logs
  * folder if the install folder is known, otherwise the log's own folder.
  *
@@ -26,13 +38,7 @@ const workerPath = path.join( __dirname, 'threads', 'log-archive-worker.js' );
  * @param {string | null | undefined} everquestInstallFolder The EverQuest install folder.
  */
 function defaultArchiveFolder( source, everquestInstallFolder ) {
-    if ( everquestInstallFolder?.length > 0 ) {
-        const logs = path.join( everquestInstallFolder, 'Logs' );
-        if ( fs.existsSync( logs ) ) {
-            return logs;
-        }
-    }
-    return path.dirname( source );
+    return everquestLogsFolder( everquestInstallFolder ) ?? path.dirname( source );
 }
 
 /**
@@ -236,4 +242,4 @@ class LogArchiver {
 
 }
 
-module.exports = { LogArchiver, archiveOutputPath, defaultArchiveFolder, workerPath };
+module.exports = { LogArchiver, archiveOutputPath, defaultArchiveFolder, everquestLogsFolder, workerPath };

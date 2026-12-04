@@ -75,6 +75,72 @@ h3 {
     }
 }
 
+.log-archives {
+    padding: 5px 0;
+
+    h3 {
+        margin: 0 0 8px;
+        font-weight: 300;
+    }
+
+    .archive-folder {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+
+        > mat-form-field {
+            flex: 1 1 auto;
+        }
+    }
+
+    .archive-error {
+        color: #ff8a80;
+    }
+
+    .archive-history-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 15px;
+
+        > h3 {
+            margin: 0;
+        }
+    }
+
+    .archive-history {
+        max-height: 260px;
+        margin-top: 10px;
+        overflow: auto;
+        background-color: #0000002e;
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+        th, td {
+            padding: 4px 8px;
+            text-align: left;
+            vertical-align: top;
+            overflow-wrap: anywhere;
+        }
+        th {
+            position: sticky;
+            top: 0;
+            background-color: #303030;
+            font-weight: 500;
+        }
+        // Short values stay on one line, so file names and errors get the room.
+        td:nth-child(1), td:nth-child(2), td:nth-child(4), td:nth-child(5) {
+            white-space: nowrap;
+        }
+        tbody {
+            border-top: 1px solid #ffffff1f;
+        }
+    }
+}
+
 .archiveTimeOfDay {
     width: 125px; 
     margin-left: 15px;

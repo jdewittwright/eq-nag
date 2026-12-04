@@ -1,5 +1,7 @@
 // Decides which logs to back up and when, and takes each one through the steps:
 //
+//  0. Check that the archive folder can be written to. If it can't, the log is
+//     left as it is.
 //  1. Rename the log to eqlog_<Character>_<server>_<unix seconds>_pending.txt.
 //     EverQuest opens its log by name for every write, so its next line starts a
 //     new log. Nag never creates the new log, since that could wipe a line.
@@ -12,8 +14,9 @@
 const fs = require( 'fs' );
 const fsp = fs.promises;
 const path = require( 'path' );
-const { LogMaintenancePlanTypes } = require( './data/models/common' );
+const { LogMaintenanceHistory, LogMaintenanceHistoryLog, LogMaintenancePlanTypes } = require( './data/models/common' );
 const { archiveOutputPath, defaultArchiveFolder } = require( './log-archiver' );
+const { checkArchiveFolder, cleanFolderPath } = require( './utilities/archive-folder' );
 const { parseLogFileName } = require( './utilities/log-file-names' );
 const { logBackupSchedule, lastScheduledTime } = require( './utilities/log-schedule' );
 
@@ -31,8 +34,8 @@ const scheduleCheckMs = 60 * 1000;
 /** How long to wait before each new try when another program has the file open. */
 const retryDelaysMs = [ 100, 250, 500, 1000 ];
 
-/** How long a log that couldn't be renamed is left alone by the size check, which runs every few seconds. */
-const renameFailureWaitMs = 10 * 60 * 1000;
+/** How long a log that couldn't be backed up is left alone by the size check, which runs every few seconds. */
+const failureWaitMs = 10 * 60 * 1000;
 
 const sleep = ms => new Promise( resolve => setTimeout( resolve, ms ) );
 
@@ -104,6 +107,33 @@ function parseRenamedLog( fileName ) {
 }
 
 /**
+ * The history entry for a run.
+ *
+ * @returns {LogMaintenanceHistory}
+ *
+ * @param {LogMaintenanceHistory['trigger']} trigger What started the run.
+ * @param {Date} startedAt When the run started.
+ * @param {Date} endedAt When the run ended.
+ * @param {ArchiveResult} result Which logs were archived, and which weren't.
+ */
+function historyEntry( trigger, startedAt, endedAt, { archived, failed } ) {
+    // The log's own path means more to the user than that of the renamed file.
+    const originalPath = source => {
+        const entryName = parseRenamedLog( path.basename( source ) )?.entryName;
+        return entryName ? path.join( path.dirname( source ), entryName ) : source;
+    };
+    return Object.assign( new LogMaintenanceHistory(), {
+        startedAt: startedAt.toISOString(),
+        endedAt: endedAt.toISOString(),
+        trigger,
+        logs: [
+            ...failed.map( ( { source, error } ) => Object.assign( new LogMaintenanceHistoryLog(), { source: originalPath( source ), error } ) ),
+            ...archived.map( ( { source, output, bytes, sourceBytes } ) => Object.assign( new LogMaintenanceHistoryLog(), { source: originalPath( source ), output, size: sourceBytes, archivedSize: bytes } ) ),
+        ],
+    } );
+}
+
+/**
  * @typedef {import('./log-archiver').ArchiveResult} ArchiveResult
  *
  * @typedef {object} RenamedLog
@@ -127,6 +157,9 @@ class LogMaintenance {
     /** @type {(logFile: string) => void} */
     #onRenamed;
 
+    /** @type {(entry: LogMaintenanceHistory) => void} */
+    #onFinished;
+
     /** @type {{ info: Function, warn: Function, error: Function }} */
     #log;
 
@@ -140,7 +173,7 @@ class LogMaintenance {
     #sizeRunQueued = false;
     #stopped = false;
 
-    /** @type {Map<string, number>} When the size check may try again, for logs that couldn't be renamed. */
+    /** @type {Map<string, number>} When the size check may try again, for logs that couldn't be backed up. */
     #retryAfter = new Map();
 
     /** @type {Set<string>} Renamed logs that are in their zip, but couldn't be deleted. */
@@ -155,14 +188,16 @@ class LogMaintenance {
      * @param {import('./log-archiver').LogArchiver} options.archiver Writes the zips.
      * @param {() => string[]} options.getLogFiles Returns the logs to look after.
      * @param {(logFile: string) => void} [options.onRenamed] Called when a log was renamed, so a new one will start from empty.
+     * @param {(entry: LogMaintenanceHistory) => void} [options.onFinished] Called after a run that had something to archive, once it's in the history.
      * @param {{ info: Function, warn: Function, error: Function }} [options.log] Where log messages go.
      * @param {() => Date} [options.now] The current time. Tests pass their own.
      */
-    constructor( { preferences, archiver, getLogFiles, onRenamed = () => { }, log = console, now = () => new Date() } ) {
+    constructor( { preferences, archiver, getLogFiles, onRenamed = () => { }, onFinished = () => { }, log = console, now = () => new Date() } ) {
         this.#preferences = preferences;
         this.#archiver = archiver;
         this.#getLogFiles = getLogFiles;
         this.#onRenamed = onRenamed;
+        this.#onFinished = onFinished;
         this.#log = log;
         this.#now = now;
     }
@@ -201,7 +236,7 @@ class LogMaintenance {
      * @returns {Promise<ArchiveResult>}
      */
     runStartup() {
-        return this.checkSchedule() ?? this.#queueRun( 'Backup at startup', size => this.#isOverSizeLimit( size ) );
+        return this.checkSchedule() ?? this.#queueRun( 'startup', size => this.#isOverSizeLimit( size ) );
     }
 
     /**
@@ -210,7 +245,7 @@ class LogMaintenance {
      * @returns {Promise<ArchiveResult>} Which logs were archived, and which weren't. It never rejects.
      */
     backUpNow() {
-        return this.#queueRun( 'Backup now', () => true );
+        return this.#queueRun( 'now', () => true );
     }
 
     /**
@@ -228,7 +263,7 @@ class LogMaintenance {
         }
 
         this.#sizeRunQueued = true;
-        return this.#queueRun( 'Backup by Size', ( size, file ) => this.#isOverSizeLimit( size ) && !this.#isWaitingToRetry( file ) )
+        return this.#queueRun( 'size', ( size, file ) => this.#isOverSizeLimit( size ) && !this.#isWaitingToRetry( file ) )
             .finally( () => this.#sizeRunQueued = false );
     }
 
@@ -259,7 +294,7 @@ class LogMaintenance {
             // Saved before the run, so a run that fails waits for the next
             // scheduled time instead of being tried again every minute.
             this.#preferences.lastScheduledLogBackup = due;
-            return this.#queueRun( schedule, size => size >= scheduledMinimumBytes );
+            return this.#queueRun( 'schedule', size => size >= scheduledMinimumBytes );
 
         } catch ( error ) {
             this.#log.error( 'LogMaintenance > Could not check the backup schedule.', error );
@@ -287,7 +322,7 @@ class LogMaintenance {
      *
      * @returns {Promise<ArchiveResult>} It never rejects.
      *
-     * @param {string} trigger What started the run, for the history.
+     * @param {LogMaintenanceHistory['trigger']} trigger What started the run.
      * @param {(size: number, logFile: string) => boolean} isDue Whether to archive a log that isn't empty.
      */
     #queueRun( trigger, isDue ) {
@@ -296,6 +331,7 @@ class LogMaintenance {
         const run = this.#lastRun.then( async () => {
             /** @type {ArchiveResult} */
             const result = { archived: [], failed: [] };
+            const startedAt = this.#now();
             try {
                 if ( !this.#stopped ) {
                     await this.#run( trigger, isDue, result );
@@ -309,7 +345,9 @@ class LogMaintenance {
 
             if ( result.archived.length > 0 || result.failed.length > 0 ) {
                 try {
-                    this.#preferences.addLogMaintenanceHistory( this.#now(), trigger, result.failed.length === 0 );
+                    const entry = historyEntry( trigger, startedAt, this.#now(), result );
+                    this.#preferences.addLogMaintenanceHistory( entry );
+                    this.#onFinished( entry );
                 } catch ( error ) {
                     this.#log.error( 'LogMaintenance > Could not save the history.', error );
                 }
@@ -328,7 +366,18 @@ class LogMaintenance {
      */
     async #run( trigger, isDue, result ) {
         const logFiles = this.#watchedLogs();
-        const renamed = await this.#findLeftovers( logFiles );
+        const checkFolder = this.#folderChecker();
+        /** @type {RenamedLog[]} */
+        const renamed = [];
+
+        for ( const leftover of await this.#findLeftovers( logFiles ) ) {
+            const problem = await checkFolder( leftover.source );
+            if ( problem ) {
+                this.#fail( result, leftover.source, problem );
+            } else {
+                renamed.push( leftover );
+            }
+        }
 
         for ( const logFile of logFiles ) {
             if ( this.#stopped ) {
@@ -340,11 +389,20 @@ class LogMaintenance {
                 continue;
             }
 
+            // Renaming a log that can't be archived would only leave more and more
+            // pending files behind.
+            const problem = await checkFolder( logFile );
+            if ( problem ) {
+                this.#retryAfter.set( pathKey( logFile ), this.#now().getTime() + failureWaitMs );
+                this.#fail( result, logFile, problem );
+                continue;
+            }
+
             try {
                 renamed.push( await this.#renameLog( logFile ) );
             } catch ( error ) {
                 if ( error?.code !== 'ENOENT' ) {
-                    this.#retryAfter.set( pathKey( logFile ), this.#now().getTime() + renameFailureWaitMs );
+                    this.#retryAfter.set( pathKey( logFile ), this.#now().getTime() + failureWaitMs );
                     this.#fail( result, logFile, `The log couldn't be renamed: ${error?.message ?? error}` );
                 }
             }
@@ -354,6 +412,35 @@ class LogMaintenance {
             this.#log.info( `LogMaintenance > Logs to archive: ${renamed.length} (${trigger}).` );
             await this.#archive( renamed, result );
         }
+    }
+
+    /**
+     * The folder a log's zip goes in.
+     *
+     * @param {string} source The full path to the log.
+     */
+    #archiveFolder( source ) {
+        return cleanFolderPath( this.#preferences.logMaintenanceRules?.destination )
+            || defaultArchiveFolder( source, this.#preferences.everquestInstallFolder );
+    }
+
+    /**
+     * Returns a function that checks the folder a log's zip goes in, and returns
+     * what's wrong with it, or null. Each folder is only checked once. A folder
+     * that was fine when it was chosen can be gone, such as on a network drive.
+     *
+     * @returns {(source: string) => Promise<string | null>}
+     */
+    #folderChecker() {
+        /** @type {Map<string, Promise<import('./utilities/archive-folder').ArchiveFolderCheck>>} */
+        const checks = new Map();
+        return async source => {
+            const folder = this.#archiveFolder( source );
+            if ( !checks.has( pathKey( folder ) ) ) {
+                checks.set( pathKey( folder ), checkArchiveFolder( folder ) );
+            }
+            return ( await checks.get( pathKey( folder ) ) ).error ?? null;
+        };
     }
 
     /** The watched logs, each listed once. */
@@ -445,7 +532,7 @@ class LogMaintenance {
 
         for ( const { source, entryName, date, leftover } of renamed ) {
             try {
-                const folder = defaultArchiveFolder( source, this.#preferences.everquestInstallFolder );
+                const folder = this.#archiveFolder( source );
 
                 if ( leftover ) {
                     // Left half-written if Nag was closed during the backup.

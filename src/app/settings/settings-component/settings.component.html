@@ -68,12 +68,56 @@
       <!-- TODO: Add more logging options. 1. Backup when Nag closes/daily.  Keep a backup file for each log day.  Would be nice to allow the user to search backedup log files for zones/raids. -->
 
     </div>
-    <div class="card-property">
-      <div class="content-right">
+    <div class="log-archives">
+      <p>Only the logs of characters in Nag are archived. Each log gets its own zip file. Scheduled archiving skips logs under 2 MB.</p>
 
-
-
+      <h3 id="archiveFolderTitle">Archive folder</h3>
+      <div class="archive-folder">
+        <mat-form-field floatLabel="always">
+          <mat-label></mat-label>
+          <input matInput type="text" aria-labelledby="archiveFolderTitle" name="archiveFolder" spellcheck="false" [(ngModel)]="archiveFolder" [placeholder]="defaultArchiveFolder ?? 'The folder each log is in'" [disabled]="checkingArchiveFolder" (focus)="loadDefaultArchiveFolder()" (change)="saveArchiveFolder()" />
+          <mat-hint>Leave this empty to use the default folder.</mat-hint>
+        </mat-form-field>
+        <button mat-flat-button type="button" [disabled]="checkingArchiveFolder" (click)="browseForArchiveFolder()">Browse</button>
       </div>
+      @if (archiveFolderError) {
+        <p class="archive-error" role="alert">The folder wasn't saved. {{archiveFolderError}}</p>
+      }
+
+      <div class="archive-history-header">
+        <h3>Archive history</h3>
+        <button mat-flat-button type="button" color="accent" [disabled]="backingUpLogs" (click)="backUpLogsNow()">{{backingUpLogs ? 'Backing up...' : 'Back up now'}}</button>
+      </div>
+      @if (logBackups.length === 0) {
+        <p>No logs have been archived yet.</p>
+      } @else {
+        <div class="archive-history">
+          <table>
+            <thead>
+              <tr><th>Date</th><th>Started by</th><th>Log</th><th>Size</th><th>Zip size</th><th>Result</th></tr>
+            </thead>
+            @for (backup of logBackups; track backup.startedAt) {
+              <tbody>
+                @for (log of backup.logs; track $index; let first = $first) {
+                  <tr>
+                    <td>{{first ? (backup.startedAt | date:'short') : ''}}</td>
+                    <td>{{first ? backupTriggerNames[backup.trigger] : ''}}</td>
+                    <td [title]="log.source">{{fileName(log.source)}}</td>
+                    <td>{{fileSize(log.size)}}</td>
+                    <td>{{fileSize(log.archivedSize)}}</td>
+                    @if (log.error) {
+                      <td class="archive-error">{{log.error}}</td>
+                    } @else {
+                      <td [title]="log.output">{{fileName(log.output)}}</td>
+                    }
+                  </tr>
+                }
+              </tbody>
+            }
+          </table>
+        </div>
+        <p>A log that couldn't be archived is kept, and tried again with the next backup.</p>
+      }
     </div>
   </fieldset>
 

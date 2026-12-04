@@ -11,6 +11,7 @@ const ForwardRef = require( './forward-ref' );
 const { SimulationProgress } = require( "./data/models/common" );
 const { isSuspect } = require( "./utilities/regex-safety" );
 const { LogArchiver } = require( "./log-archiver" );
+const { registerLogBackupHandlers } = require( "./log-backup-ipc" );
 const { LogMaintenance } = require( "./log-maintenance" );
 const CombatDatabase = require( "./data/combat-database" );
 const customAlphabet = require( 'nanoid' ).customAlphabet;
@@ -153,7 +154,14 @@ class LogBootstrapper {
                     }
                 }
             },
+            onFinished: () => {
+                const mainWindow = mainWindowRef?.reference;
+                if ( mainWindow && !mainWindow.isDestroyed() ) {
+                    mainWindow.webContents.send( 'log:backup:history', userPreferences.logMaintenanceHistory );
+                }
+            },
         } );
+        registerLogBackupHandlers( userPreferences, () => this.backUpLogsNow() );
 
         ipcMain.on( 'app:clear-log-history', ( event ) => {
             for ( let key in logWatchers ) {

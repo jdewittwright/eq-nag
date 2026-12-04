@@ -30,6 +30,8 @@ const AdmZip = require( path.join( appDir, 'node_modules/adm-zip' ) );
 const { runJob } = require( path.join( appDir, 'src/electron/threads/log-archive-worker.js' ) );
 const { LogArchiver } = require( path.join( appDir, 'src/electron/log-archiver.js' ) );
 const { LogMaintenance, pendingLogPath, parseRenamedLog } = require( path.join( appDir, 'src/electron/log-maintenance.js' ) );
+const { checkArchiveFolder } = require( path.join( appDir, 'src/electron/utilities/archive-folder.js' ) );
+const { executeDataMigration } = require( path.join( appDir, 'src/electron/data/migrations/user-preferences-database-migration.js' ) );
 const { logBackupSchedule, lastScheduledTime } = require( path.join( appDir, 'src/electron/utilities/log-schedule.js' ) );
 const UserPreferencesStore = require( path.join( appDir, 'src/electron/data/user-preferences.js' ) );
 
@@ -54,6 +56,7 @@ const fork = hooks => () => {
     };
     child.postMessage = ( { job } ) => {
         hooks.jobs.push( job );
+        hooks.beforeJob?.();
         runJob( job, message => {
             if ( message.type === 'archived' ) hooks.onArchived?.( message );
             setImmediate( () => !exited && child.emit( 'message', message ) );
@@ -74,18 +77,19 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
         fs.writeFileSync( file( name ), typeof content === 'number' ? Buffer.alloc( content, 'x' ) : content );
     }
 
-    const t = { dir, file, now, jobs: [], history: [], renamed: [], watched: Object.keys( logs ).map( file ) };
+    const t = { dir, file, now, jobs: [], history: [], finished: [], renamed: [], watched: Object.keys( logs ).map( file ) };
     t.preferences = {
         logMaintenanceRules: rules,
         lastScheduledLogBackup: last,
         everquestInstallFolder: null,
-        addLogMaintenanceHistory: ( timestamp, trigger, success ) => t.history.push( { timestamp, trigger, success } ),
+        addLogMaintenanceHistory: entry => t.history.push( entry ),
     };
     t.maintenance = new LogMaintenance( {
         preferences: t.preferences,
         archiver: new LogArchiver( { log: quiet, fork: fork( t ) } ),
         getLogFiles: () => t.watched,
         onRenamed: logFile => t.renamed.push( logFile ),
+        onFinished: entry => t.finished.push( entry ),
         log: quiet,
         now: () => t.now,
     } );
@@ -130,7 +134,10 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     check( 'Nag doesn\'t create the new logs, and leaves everything else alone', t.files() === [ 'LogArchive.zip', `eqlog_A_x_${at}_archived.zip`, `eqlog_B_x_${at}_archived.zip`, 'eqlog_Empty_x.txt', 'eqlog_Other_x.txt' ].sort().join( ' ' ), t.files() );
     check( 'The zip holds the log under its original name', t.zipText( `eqlog_A_x_${at}_archived.zip` ) === 'eqlog_A_x.txt:log a' );
     check( 'The watchers are told which logs were renamed', t.renamed.length === 2 && t.renamed[ 0 ] === t.file( 'eqlog_A_x.txt' ) );
-    check( 'The run is in the history', t.history.length === 1 && t.history[ 0 ].success && t.history[ 0 ].trigger === 'Backup now' );
+    const [ kept ] = t.history;
+    check( 'The run is in the history', t.history.length === 1 && kept.trigger === 'now' && kept.startedAt === monday.toISOString() && kept.endedAt === monday.toISOString() && kept.logs.length === 2, JSON.stringify( kept ) );
+    check( 'The history has each log\'s own path, its zip and both sizes', JSON.stringify( kept.logs[ 0 ] ) === JSON.stringify( { source: t.file( 'eqlog_A_x.txt' ), output: t.file( `eqlog_A_x_${at}_archived.zip` ), size: 5, archivedSize: fs.statSync( t.file( `eqlog_A_x_${at}_archived.zip` ) ).size, error: null } ), JSON.stringify( kept.logs[ 0 ] ) );
+    check( 'The settings screen is told', t.finished.length === 1 && t.finished[ 0 ] === kept );
     check( 'Afterwards it isn\'t busy', !t.maintenance.isBusy );
 
     r = await t.maintenance.backUpNow();
@@ -172,6 +179,7 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     t.now = new Date( 2026, 10, 30, 12, 0, 20 );
     r = await t.maintenance.checkSchedule();
     check( 'At the scheduled time, logs of 2 MB or more are archived', r?.archived.length === 1 && path.basename( r.archived[ 0 ].output ).startsWith( 'eqlog_Big_x_' ) && fs.existsSync( t.file( 'eqlog_Small_x.txt' ) ) );
+    check( 'The history says it was the schedule', t.history[ 0 ].trigger === 'schedule' );
     check( 'The scheduled time is remembered', t.preferences.lastScheduledLogBackup.getTime() === noon.getTime() );
     check( 'It only runs once', t.maintenance.checkSchedule() === null );
 
@@ -208,20 +216,57 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     check( 'At startup, logs over the size limit are archived', r.archived.length === 1 && fs.existsSync( t.file( 'eqlog_Small_x.txt' ) ) );
 
     // --== Failures ==--
-    t = setUp( { logs: { 'eqlog_A_x.txt': 'keep me' } } );
-    t.preferences.everquestInstallFolder = path.join( tmp, 'blocked' );
-    fs.mkdirSync( t.preferences.everquestInstallFolder );
-    // A file where the Logs folder should be, so no zip can be written.
-    fs.writeFileSync( path.join( t.preferences.everquestInstallFolder, 'Logs' ), '' );
+    const zips = path.join( tmp, 'zips' );
+    const to = destination => ( { ...off, destination } );
+    fs.mkdirSync( zips );
+    t = setUp( { rules: to( zips ), logs: { 'eqlog_A_x.txt': 'keep me' } } );
+    // The folder disappears after the log was renamed, and a file takes its place.
+    t.beforeJob = () => { fs.rmdirSync( zips ); fs.writeFileSync( zips, '' ); };
     r = await t.maintenance.backUpNow();
     const pending = `eqlog_A_x_${at}_pending.txt`;
     check( 'If archiving fails, the pending file is kept', r.failed.length === 1 && fs.readFileSync( t.file( pending ), 'utf-8' ) === 'keep me' );
-    check( 'The failure is in the history', t.history.length === 1 && t.history[ 0 ].success === false );
-    t.preferences.everquestInstallFolder = null;
+    check( 'The failure is in the history', t.history.length === 1 && t.history[ 0 ].logs[ 0 ].error?.length > 0 && t.history[ 0 ].logs[ 0 ].output === null && t.history[ 0 ].logs[ 0 ].source === t.file( 'eqlog_A_x.txt' ), JSON.stringify( t.history ) );
+    t.beforeJob = null;
+    fs.rmSync( zips );
+    t.preferences.logMaintenanceRules = off;
     fs.writeFileSync( t.file( 'eqlog_A_x.txt' ), 'newer' );
     t.now = new Date( monday.getTime() + 5000 );
     r = await t.maintenance.backUpNow();
     check( 'The next run archives it too', r.archived.length === 2 && t.zipText( `eqlog_A_x_${at}_archived.zip` ).endsWith( ':keep me' ) && t.zipText( `eqlog_A_x_${at + 5}_archived.zip` ).endsWith( ':newer' ) && !fs.existsSync( t.file( pending ) ) );
+
+    // --== Destination ==--
+    fs.mkdirSync( zips );
+    t = setUp( { rules: to( `  "${zips}"  ` ), logs: { 'eqlog_A_x.txt': 'elsewhere' } } );
+    t.preferences.everquestInstallFolder = tmp;
+    r = await t.maintenance.backUpNow();
+    check( 'Zips go in the chosen folder', r.archived[ 0 ]?.output === path.join( zips, `eqlog_A_x_${at}_archived.zip` ) && fs.readdirSync( zips ).join() === `eqlog_A_x_${at}_archived.zip` && t.files() === '', `${t.files()} | ${fs.readdirSync( zips )}` );
+
+    const gone = path.join( tmp, 'unplugged' );
+    t = setUp( { rules: { ...bySize( 1 ), destination: gone }, logs: { 'eqlog_A_x.txt': 2 * mb }, unwatched: { 'eqlog_A_x_1795910400_pending.txt': 'left' } } );
+    r = await t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb );
+    check( 'If the chosen folder is gone, the logs are left as they are', r.failed.length === 2 && t.files() === 'eqlog_A_x.txt eqlog_A_x_1795910400_pending.txt' && t.jobs.length === 0, t.files() );
+    check( 'Nag doesn\'t create the missing folder', !fs.existsSync( gone ) );
+    check( 'The history says what\'s wrong', t.history[ 0 ].logs.every( l => l.error.includes( gone ) ) );
+    check( 'The size check leaves it alone for a while', t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb ) === null );
+    fs.mkdirSync( gone );
+    t.now = new Date( monday.getTime() + 11 * 60 * 1000 );
+    r = await t.maintenance.checkSize( t.file( 'eqlog_A_x.txt' ), 2 * mb );
+    check( 'Once the folder is back, both are archived', r.archived.length === 2 && fs.readdirSync( gone ).length === 2 && t.files() === '' );
+
+    const statusOf = async ( folder, options ) => ( await checkArchiveFolder( folder, options ) ).status;
+    check( 'A folder that can be written to is fine, and no test file is left', await statusOf( zips ) === 'ok' && !fs.readdirSync( zips ).some( n => n.endsWith( '.tmp' ) ) );
+    check( 'A path copied from Explorer is tidied up', ( await checkArchiveFolder( ` "${zips}" ` ) ).folder === zips );
+    const deep = path.join( tmp, 'new', 'deeper' );
+    check( 'A missing folder is reported as missing', await statusOf( deep ) === 'missing' && !fs.existsSync( deep ) );
+    check( 'A missing folder is created when asked', await statusOf( deep, { create: true } ) === 'ok' && fs.existsSync( deep ) );
+    const aFile = path.join( tmp, 'a file' );
+    fs.writeFileSync( aFile, 'x' );
+    check( 'A file isn\'t a folder', await statusOf( aFile ) === 'invalid' && await statusOf( aFile, { create: true } ) === 'invalid' );
+    check( 'Only full paths are accepted', ( await Promise.all( [ 'Logs', '..\\Logs', '\\Logs', 'C:Logs', '', null, {} ].map( f => statusOf( f ) ) ) ).every( status => status === 'invalid' ) );
+    const writeFile = fs.promises.writeFile;
+    fs.promises.writeFile = async () => { throw Object.assign( new Error( 'EPERM: operation not permitted' ), { code: 'EPERM' } ); };
+    check( 'A folder that can\'t be written to is refused', await statusOf( zips ) === 'invalid' );
+    fs.promises.writeFile = writeFile;
 
     // A program that keeps the log open carries on writing to the renamed file.
     t = setUp( { logs: { 'eqlog_A_x.txt': 'one' } } );
@@ -279,7 +324,18 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     // --== Settings ==--
     const save = data => fs.writeFileSync( path.join( tmp, 'user-preferences.json' ), JSON.stringify( data ) );
     const entry = ( timestamp, logSchedule ) => ( { timestamp: timestamp.toISOString(), logSchedule, success: true } );
-    save( { logMaintenanceRules: bySchedule( [ 1 ] ), logMaintenanceHistory: [ entry( weekAgo, '0 0 12 * * 1' ), entry( noon, 'Backup by Size' ) ] } );
+    const updated = data => { executeDataMigration( data ); return data; };
+    const oldRules = { ...bySchedule( [ 1 ] ), includeAllWatched: true, includeLogFiles: [], excludeLogFiles: [] };
+    const oldHistory = [ entry( weekAgo, '0 0 12 * * 1' ), entry( noon, 'Backup by Size' ) ];
+    save( { version: 12, logMaintenanceRules: oldRules, logMaintenanceHistory: oldHistory } );
+    check( 'Old history isn\'t shown before the update is done', new UserPreferencesStore().logMaintenanceHistory.length === 0 );
+
+    const data = updated( { version: 12, logMaintenanceRules: oldRules, logMaintenanceHistory: oldHistory } );
+    check( 'The update drops the old history and the unused settings', data.logMaintenanceHistory.length === 0 && JSON.stringify( data.logMaintenanceRules ) === JSON.stringify( bySchedule( [ 1 ] ) ), JSON.stringify( data ) );
+    check( 'The update keeps a last run that\'s already saved', updated( { version: 12, lastScheduledLogBackup: noon.toISOString(), logMaintenanceHistory: oldHistory } ).lastScheduledLogBackup === noon.toISOString() );
+    check( 'The update works without log settings or history', updated( { version: 12 } ).version === 13 );
+
+    save( data );
     let preferences = new UserPreferencesStore();
     check( 'After an update, the last scheduled run comes from the old history', preferences.lastScheduledLogBackup?.getTime() === weekAgo.getTime(), preferences.lastScheduledLogBackup );
     preferences.logMaintenanceRules = { ...bySchedule( [ 1 ] ), maxLogFileSizeMb: 20 };
@@ -293,6 +349,25 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     preferences.logMaintenanceRules = off;
     preferences.logMaintenanceRules = bySchedule( [ 1 ], 9 );
     check( 'Turning the schedule back on counts from now', preferences.lastScheduledLogBackup.getTime() >= before );
+
+    // --== History ==--
+    save( { version: 13 } );
+    preferences = new UserPreferencesStore();
+    const backup = ( n, trigger, error = null ) => ( { startedAt: new Date( monday.getTime() + n * 1000 ).toISOString(), endedAt: new Date( monday.getTime() + n * 1000 + 500 ).toISOString(), trigger, logs: [ { source: 'a.txt', output: null, size: null, archivedSize: null, error } ] } );
+    for ( let n = 1; n <= 55; n++ ) {
+        preferences.addLogMaintenanceHistory( backup( n, 'now' ) );
+    }
+    let history = new UserPreferencesStore().logMaintenanceHistory;
+    check( 'The last 50 backups are kept', history.length === 50 && history[ 0 ].startedAt === backup( 6 ).startedAt && history[ 49 ].startedAt === backup( 55 ).startedAt );
+    for ( const n of [ 60, 61, 62 ] ) {
+        preferences.addLogMaintenanceHistory( backup( n, 'size', 'unplugged' ) );
+    }
+    history = new UserPreferencesStore().logMaintenanceHistory;
+    check( 'The same failure by size, over and over, is one entry', history.length === 50 && history[ 49 ].startedAt === backup( 60 ).startedAt && history[ 49 ].endedAt === backup( 62 ).endedAt && history[ 48 ].trigger === 'now' );
+    preferences.addLogMaintenanceHistory( backup( 63, 'size', 'full' ) );
+    preferences.addLogMaintenanceHistory( backup( 64, 'now', 'full' ) );
+    preferences.addLogMaintenanceHistory( backup( 65, 'now', 'full' ) );
+    check( 'Other failures have their own entries', preferences.logMaintenanceHistory.slice( -4 ).map( b => b.startedAt ).join() === [ 60, 63, 64, 65 ].map( n => backup( n ).startedAt ).join() );
 
     fs.rmSync( tmp, { recursive: true, force: true } );
     finish();
