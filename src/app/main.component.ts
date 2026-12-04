@@ -14,6 +14,8 @@ import { TriggersComponent } from './triggers/triggers.component';
 const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const nanoid = customAlphabet( alphabet, 16 );
 
+const settingsTab = 4;
+
 @Component( {
     selector: 'app-main',
     templateUrl: 'main.component.html',
@@ -27,6 +29,7 @@ export class MainComponent implements OnInit {
     public dkpEntries: DkpEntryModel[] = [];
     public logFile: string = 'Not Selected';
     public showConsole: boolean = true;
+    public selectedTab: number = 0;
     public enableFct: boolean = false;
     public showCriticalsInline: boolean = false;
     public overlays: OverlayWindowModel[] = [];
@@ -121,6 +124,11 @@ export class MainComponent implements OnInit {
             
             this.ipcService.getSetupCompleted().subscribe( completed => this.setupCompleted = completed );
 
+        } );
+
+        this.ipcService.onShowLogBackupHistory().subscribe( () => {
+            this.selectedTab = settingsTab;
+            this.settingsPanel.showLogBackupHistory();
         } );
 
         this.ipcService.logFileChanged().subscribe( data => this.logFile = data );
@@ -290,9 +298,10 @@ export class MainComponent implements OnInit {
     }
 
     onChangeTabs( selectedIndex: number ): void {
+        this.selectedTab = selectedIndex;
         this.showConsole = selectedIndex === 0;
 
-        if ( selectedIndex === 4 ) {
+        if ( selectedIndex === settingsTab ) {
             this.settingsPanel.loadSettings();
         }
     }

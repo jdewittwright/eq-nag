@@ -659,6 +659,8 @@ class UserPreferencesStore extends Store {
     /**
      * Adds a log backup to the history, and drops the oldest if there are too many.
      *
+     * @returns {boolean} False if it only repeats the latest one.
+     *
      * @param {import('./models/common').LogMaintenanceHistory} entry The backup.
      */
     addLogMaintenanceHistory( entry ) {
@@ -669,7 +671,8 @@ class UserPreferencesStore extends Store {
         // example because a network drive is disconnected. That's one entry, so it
         // doesn't push everything else out of the history.
         const last = history.at( -1 );
-        if ( entry.trigger === 'size' && last?.trigger === 'size' && entry.logs.every( l => l.error != null ) && JSON.stringify( last.logs ) === JSON.stringify( entry.logs ) ) {
+        const repeats = entry.trigger === 'size' && last?.trigger === 'size' && entry.logs.every( l => l.error != null ) && JSON.stringify( last.logs ) === JSON.stringify( entry.logs );
+        if ( repeats ) {
             last.endedAt = entry.endedAt;
         } else {
             history.push( entry );
@@ -677,6 +680,7 @@ class UserPreferencesStore extends Store {
 
         this.#data.logMaintenanceHistory = history.slice( -logMaintenanceHistoryLimit );
         this.storeDataFile( this.#data );
+        return !repeats;
     }
 
 

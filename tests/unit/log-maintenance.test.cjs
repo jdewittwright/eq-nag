@@ -32,6 +32,7 @@ const { LogArchiver } = require( path.join( appDir, 'src/electron/log-archiver.j
 const { LogMaintenance, pendingLogPath, parseRenamedLog } = require( path.join( appDir, 'src/electron/log-maintenance.js' ) );
 const { checkArchiveFolder } = require( path.join( appDir, 'src/electron/utilities/archive-folder.js' ) );
 const { executeDataMigration } = require( path.join( appDir, 'src/electron/data/migrations/user-preferences-database-migration.js' ) );
+const { backupFailureText } = require( path.join( appDir, 'src/electron/log-backup-notification.js' ) );
 const { logBackupSchedule, lastScheduledTime } = require( path.join( appDir, 'src/electron/utilities/log-schedule.js' ) );
 const UserPreferencesStore = require( path.join( appDir, 'src/electron/data/user-preferences.js' ) );
 
@@ -77,7 +78,7 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
         fs.writeFileSync( file( name ), typeof content === 'number' ? Buffer.alloc( content, 'x' ) : content );
     }
 
-    const t = { dir, file, now, jobs: [], history: [], finished: [], renamed: [], watched: Object.keys( logs ).map( file ) };
+    const t = { dir, file, now, jobs: [], history: [], finished: [], notices: [], renamed: [], watched: Object.keys( logs ).map( file ) };
     t.preferences = {
         logMaintenanceRules: rules,
         lastScheduledLogBackup: last,
@@ -90,6 +91,7 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
         getLogFiles: () => t.watched,
         onRenamed: logFile => t.renamed.push( logFile ),
         onFinished: entry => t.finished.push( entry ),
+        onFailed: entry => t.notices.push( entry ),
         log: quiet,
         now: () => t.now,
     } );
@@ -138,6 +140,7 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     check( 'The run is in the history', t.history.length === 1 && kept.trigger === 'now' && kept.startedAt === monday.toISOString() && kept.endedAt === monday.toISOString() && kept.logs.length === 2, JSON.stringify( kept ) );
     check( 'The history has each log\'s own path, its zip and both sizes', JSON.stringify( kept.logs[ 0 ] ) === JSON.stringify( { source: t.file( 'eqlog_A_x.txt' ), output: t.file( `eqlog_A_x_${at}_archived.zip` ), size: 5, archivedSize: fs.statSync( t.file( `eqlog_A_x_${at}_archived.zip` ) ).size, error: null } ), JSON.stringify( kept.logs[ 0 ] ) );
     check( 'The settings screen is told', t.finished.length === 1 && t.finished[ 0 ] === kept );
+    check( 'A backup that works gives no notification', t.notices.length === 0 );
     check( 'Afterwards it isn\'t busy', !t.maintenance.isBusy );
 
     r = await t.maintenance.backUpNow();
@@ -226,6 +229,7 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     const pending = `eqlog_A_x_${at}_pending.txt`;
     check( 'If archiving fails, the pending file is kept', r.failed.length === 1 && fs.readFileSync( t.file( pending ), 'utf-8' ) === 'keep me' );
     check( 'The failure is in the history', t.history.length === 1 && t.history[ 0 ].logs[ 0 ].error?.length > 0 && t.history[ 0 ].logs[ 0 ].output === null && t.history[ 0 ].logs[ 0 ].source === t.file( 'eqlog_A_x.txt' ), JSON.stringify( t.history ) );
+    check( 'A failure gives a notification', t.notices.length === 1 && t.notices[ 0 ] === t.history[ 0 ] );
     t.beforeJob = null;
     fs.rmSync( zips );
     t.preferences.logMaintenanceRules = off;
@@ -336,6 +340,27 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     r = await run;
     check( 'A run that hasn\'t started when Nag closes doesn\'t touch the logs', r.archived.length === 0 && t.files() === 'eqlog_A_x.txt' );
 
+    // Closed during a backup: the next start picks it up, so it's no failure.
+    t = setUp( { logs: { 'eqlog_A_x.txt': 'a' } } );
+    t.beforeJob = () => t.maintenance.stop();
+    r = await t.maintenance.backUpNow();
+    check( 'Closing Nag during a backup gives no notification', r.failed.length === 1 && t.notices.length === 0, JSON.stringify( r ) );
+
+    // --== Notifications ==--
+    const failure = ( ...logs ) => backupFailureText( { trigger: 'size', logs: logs.map( ( [ source, error ] ) => ( { source, error } ) ) } );
+    const a = 'D:\\Logs\\eqlog_A_x.txt', b = 'D:\\Logs\\eqlog_B_x.txt';
+    const text = [
+        failure( [ a, 'The drive is gone.' ], [ b, null ] ).content,
+        failure( [ a, 'The drive is gone.' ], [ b, 'The drive is gone.' ] ).content,
+        failure( [ a, 'One.' ], [ b, 'Two.' ] ).content,
+        failure( [ '', 'Oops.' ] ).content,
+    ];
+    check( 'The notification says which log failed and why', text[ 0 ] === 'eqlog_A_x.txt couldn\'t be archived. Nothing was lost. The drive is gone.', text[ 0 ] );
+    check( 'Several logs with the same problem are one sentence', text[ 1 ] === '2 logs couldn\'t be archived. Nothing was lost. The drive is gone.', text[ 1 ] );
+    check( 'Different problems are left to the history', text[ 2 ] === '2 logs couldn\'t be archived. Nothing was lost. Click here for the reasons.', text[ 2 ] );
+    check( 'A run that stopped has a notification too', text[ 3 ] === 'The backup stopped. Nothing was lost. Oops.', text[ 3 ] );
+    check( 'Windows\'s limit for the text is kept', failure( [ a, 'x'.repeat( 500 ) ] ).content.length === 255 );
+
     // --== Settings ==--
     const save = data => fs.writeFileSync( path.join( tmp, 'user-preferences.json' ), JSON.stringify( data ) );
     const entry = ( timestamp, logSchedule ) => ( { timestamp: timestamp.toISOString(), logSchedule, success: true } );
@@ -374,15 +399,25 @@ const setUp = ( { rules = off, logs = {}, unwatched = {}, last = null, now = mon
     }
     let history = new UserPreferencesStore().logMaintenanceHistory;
     check( 'The last 50 backups are kept', history.length === 50 && history[ 0 ].startedAt === backup( 6 ).startedAt && history[ 49 ].startedAt === backup( 55 ).startedAt );
-    for ( const n of [ 60, 61, 62 ] ) {
-        preferences.addLogMaintenanceHistory( backup( n, 'size', 'unplugged' ) );
-    }
+    const isNew = [ 60, 61, 62 ].map( n => preferences.addLogMaintenanceHistory( backup( n, 'size', 'unplugged' ) ) );
+    check( 'Only the first of the same failures is new', isNew.join() === 'true,false,false', isNew.join() );
     history = new UserPreferencesStore().logMaintenanceHistory;
     check( 'The same failure by size, over and over, is one entry', history.length === 50 && history[ 49 ].startedAt === backup( 60 ).startedAt && history[ 49 ].endedAt === backup( 62 ).endedAt && history[ 48 ].trigger === 'now' );
     preferences.addLogMaintenanceHistory( backup( 63, 'size', 'full' ) );
     preferences.addLogMaintenanceHistory( backup( 64, 'now', 'full' ) );
     preferences.addLogMaintenanceHistory( backup( 65, 'now', 'full' ) );
     check( 'Other failures have their own entries', preferences.logMaintenanceHistory.slice( -4 ).map( b => b.startedAt ).join() === [ 60, 63, 64, 65 ].map( n => backup( n ).startedAt ).join() );
+
+    // The maintenance itself, with these preferences.
+    t = setUp( { logs: { 'eqlog_A_x.txt': 2 * mb } } );
+    preferences.logMaintenanceRules = { ...bySize( 1 ), destination: path.join( tmp, 'never there' ) };
+    const notices = [];
+    const repeating = new LogMaintenance( { preferences, archiver: new LogArchiver( { log: quiet, fork: fork( t ) } ), getLogFiles: () => t.watched, onFailed: entry => notices.push( entry ), log: quiet, now: () => t.now } );
+    for ( let n = 0; n < 3; n++ ) {
+        await repeating.checkSize( t.watched[ 0 ], 2 * mb );
+        t.now = new Date( t.now.getTime() + 11 * 60 * 1000 );
+    }
+    check( 'The same failure over and over gives one notification', notices.length === 1, notices.length );
 
     fs.rmSync( tmp, { recursive: true, force: true } );
     finish();

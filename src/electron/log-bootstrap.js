@@ -108,6 +108,9 @@ class LogBootstrapper {
     /** @type {(character: string) => void} */
     onLogWatcherWindowClosed = undefined;
 
+    /** @type {(entry: import('./data/models/common').LogMaintenanceHistory) => void} Called when there's a failed log backup to tell the user about. */
+    onLogBackupFailed = undefined;
+
 
 
 
@@ -160,6 +163,7 @@ class LogBootstrapper {
                     mainWindow.webContents.send( 'log:backup:history', userPreferences.logMaintenanceHistory );
                 }
             },
+            onFailed: entry => this.onLogBackupFailed?.( entry ),
         } );
         registerLogBackupHandlers( userPreferences, () => this.backUpLogsNow() );
 

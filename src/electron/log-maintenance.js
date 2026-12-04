@@ -171,6 +171,9 @@ class LogMaintenance {
     /** @type {(entry: LogMaintenanceHistory) => void} */
     #onFinished;
 
+    /** @type {(entry: LogMaintenanceHistory) => void} */
+    #onFailed;
+
     /** @type {{ info: Function, warn: Function, error: Function }} */
     #log;
 
@@ -200,15 +203,17 @@ class LogMaintenance {
      * @param {() => string[]} options.getLogFiles Returns the logs to look after.
      * @param {(logFile: string) => void} [options.onRenamed] Called when a log was renamed, so a new one will start from empty.
      * @param {(entry: LogMaintenanceHistory) => void} [options.onFinished] Called after a run that had something to archive, once it's in the history.
+     * @param {(entry: LogMaintenanceHistory) => void} [options.onFailed] Called when there's a failure to tell the user about. Not for one that only repeats, or because Nag is closing.
      * @param {{ info: Function, warn: Function, error: Function }} [options.log] Where log messages go.
      * @param {() => Date} [options.now] The current time. Tests pass their own.
      */
-    constructor( { preferences, archiver, getLogFiles, onRenamed = () => { }, onFinished = () => { }, log = console, now = () => new Date() } ) {
+    constructor( { preferences, archiver, getLogFiles, onRenamed = () => { }, onFinished = () => { }, onFailed = () => { }, log = console, now = () => new Date() } ) {
         this.#preferences = preferences;
         this.#archiver = archiver;
         this.#getLogFiles = getLogFiles;
         this.#onRenamed = onRenamed;
         this.#onFinished = onFinished;
+        this.#onFailed = onFailed;
         this.#log = log;
         this.#now = now;
     }
@@ -355,12 +360,21 @@ class LogMaintenance {
             }
 
             if ( result.archived.length > 0 || result.failed.length > 0 ) {
+                const entry = historyEntry( trigger, startedAt, this.#now(), result );
+                let isNew = true;
                 try {
-                    const entry = historyEntry( trigger, startedAt, this.#now(), result );
-                    this.#preferences.addLogMaintenanceHistory( entry );
+                    isNew = this.#preferences.addLogMaintenanceHistory( entry ) !== false;
                     this.#onFinished( entry );
                 } catch ( error ) {
                     this.#log.error( 'LogMaintenance > Could not save the history.', error );
+                }
+
+                if ( result.failed.length > 0 && isNew && !this.#stopped ) {
+                    try {
+                        this.#onFailed( entry );
+                    } catch ( error ) {
+                        this.#log.error( 'LogMaintenance > Could not report the failure.', error );
+                    }
                 }
             }
             return result;

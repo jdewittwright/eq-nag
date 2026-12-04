@@ -38,6 +38,7 @@ import ForwardRef from "./src/electron/forward-ref.js";
 import WindowManager from "./src/electron/window-manager.js";
 import CharacterDatabaseStore from "./src/electron/data/character-database.js";
 import LogBootstrapper from "./src/electron/log-bootstrap.js";
+import { backupFailureText } from "./src/electron/log-backup-notification.js";
 import GameResources from "./src/electron/data/game-resources.js";
 import FilesDatabaseStore from "./src/electron/data/files-database.js";
 import GinaImporter from "./src/electron/gina-importer.js";
@@ -138,11 +139,37 @@ function createTray() {
         mainWindow.show();
     } );
 
+    // Failed log backups are the only notifications from the tray.
+    appTrayMenu.on( 'balloon-click', () => {
+        if ( !mainWindow || mainWindow.isDestroyed() ) {
+            return;
+        }
+        if ( mainWindow.isMinimized() ) {
+            mainWindow.restore();
+        }
+        mainWindow.show();
+        mainWindow.webContents.send( 'log:backup:show-history' );
+    } );
+
     appTrayMenu.setToolTip( 'Nag' );
     appTrayMenu.setContextMenu( contextMenu );
 
     return appTrayMenu;
 }
+
+/**
+ * Tells the user that a log backup failed. The notification comes from the tray
+ * icon, because Electron's own Notification needs a shortcut in the Start menu,
+ * which the portable version doesn't have.
+ */
+logBootstrap.onLogBackupFailed = entry => {
+    if ( entry.trigger === 'now' && mainWindow?.isFocused() ) {
+        // The window they pressed the button in already says so.
+        return;
+    }
+    // No sound, so it can't be mistaken for a trigger.
+    trayMenu?.displayBalloon( { ...backupFailureText( entry ), iconType: 'error', noSound: true } );
+};
 
 const checkForUpdates = () => {
     if ( !doUpdateCheck ) {

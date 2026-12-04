@@ -84,7 +84,7 @@
         <p class="archive-error" role="alert">The folder wasn't saved. {{archiveFolderError}}</p>
       }
 
-      <div class="archive-history-header">
+      <div class="archive-history-header" #archiveHistoryHeader>
         <h3>Archive history</h3>
         <button mat-flat-button type="button" color="accent" [disabled]="backingUpLogs" (click)="backUpLogsNow()">{{backingUpLogs ? 'Backing up...' : 'Back up now'}}</button>
       </div>

@@ -395,6 +395,16 @@ export class IpcService {
     }
 
     /**
+     * Returns a value each time the user clicks the notification for a failed
+     * log backup.
+     */
+    public onShowLogBackupHistory(): Observable<void> {
+        return new Observable<void>( observer => {
+            window.api.ipc.on( 'log:backup:show-history', () => this.ngZone.run( () => observer.next() ) );
+        } );
+    }
+
+    /**
      * Archives every watched log that isn't empty.
      *
      * @returns Returns how many logs were archived, and how many weren't.

@@ -86,6 +86,7 @@ export class SettingsComponent implements OnInit {
     private overlays: OverlayWindowModel[] = [];
 
     @Input() public characterList: CharactersListComponent;
+    @ViewChild( 'archiveHistoryHeader', { static: true } ) public archiveHistoryHeader: ElementRef<HTMLDivElement>;
     @ViewChild( 'combatStatisticsGroup', { static: true } ) public combatStatisticsGroup: ElementRef<HTMLFieldSetElement>;
 
     constructor(
@@ -327,6 +328,14 @@ export class SettingsComponent implements OnInit {
                 'There are no logs to archive.' ),
             error: () => finish( 'The logs couldn\'t be archived.' ),
         } );
+    }
+
+    /**
+     * Scrolls to the archive history.
+     */
+    public showLogBackupHistory(): void {
+        // The tab has to be on screen first, if it wasn't the selected one.
+        window.setTimeout( () => this.archiveHistoryHeader.nativeElement.scrollIntoView( { block: 'center' } ), 250 );
     }
 
     /** Returns the name of a file, without its folder. */
