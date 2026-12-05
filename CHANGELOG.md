@@ -3,7 +3,30 @@
 Each version's section is written to be pasted into its GitHub release
 description, which Nag shows in the Update Notes window.
 
-## v0.4.1 (unreleased)
+## v0.5.0 (unreleased)
+
+### New
+- **Every log backup gets its own zip.** Nag used to add all your logs to one `LogArchive.zip` that never stopped growing. Each log now goes into its own zip, named after the character, the server and the time of the backup. Your existing `LogArchive.zip` is left as it is.
+- **Choose where your archives go.** Settings has a new Archive folder, which can be on another drive or a network drive. Leave it empty to use your EverQuest Logs folder.
+- **Back up now.** A new button in Settings archives the logs of all your characters in Nag straight away, whatever their size.
+- **See what was archived.** The Archive history in Settings shows your last 50 backups, with the size of each log and its zip, and the reason if one failed.
+- **Nag tells you when a backup fails.** You get a Windows notification, without a sound so you can't mistake it for a trigger. Click it to see what went wrong. Your log is kept, and Nag tries again later.
+
+### Changes
+- **Scheduled backups have been rebuilt.** They archive whole logs, and skip logs under 2 MB. If Nag was closed at the scheduled time, the backup runs the next time Nag starts. If it fails, for example because a network drive isn't connected yet, Nag tries again every 10 minutes for about 2 hours. If no days are selected, there are no scheduled backups; before, they ran every day.
+- **A character's log is gone after a backup until you play them again.** EverQuest makes a new log the next time it has something to write.
+- **The backup history starts over.** The old one didn't record which logs were archived, so it couldn't be shown.
+
+### Fixes
+- **Backups don't lose lines from your log.** Nag used to make the new log itself, which could wipe a line EverQuest had just written. EverQuest now makes it, and your triggers keep working while the old log is archived.
+- **Logs are checked more carefully before they're deleted.** Nag now unpacks each new zip and compares it with the log first. If Nag is closed during a backup, it finishes the job the next time it starts.
+- **Logs over 4 GB can be archived.** File Explorer and 7-Zip can open these zips, but some older tools, such as Windows PowerShell 5.1, can't.
+- **Triggers don't miss lines when a log is replaced.** Lines written just before or after EverQuest started a new log could be skipped. Old lines also no longer set off triggers again if a log disappears for a moment.
+- **"Close after Archiving" always works.** At the start of a backup, the button could ask the same question again instead of waiting.
+- **Archived copies of logs aren't mistaken for characters.** Only real EverQuest logs are recognized when you add a character.
+- **Removed the extra gap below the hints in text boxes.**
+
+## v0.4.1
 
 ### Fixes
 - **The death recap works again.** Since v0.3.0, the death recap window opened with a spinner that never stopped for almost every log, so it never showed anything. It now shows the damage you took, where it came from and the encounter's statistics. It also no longer gets stuck when a damage over time spell was hurting you before you died.

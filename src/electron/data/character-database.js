@@ -10,6 +10,7 @@ const { CharacterModel, CharacterStoreModel, TriggersProfileModel } = require( "
 const fs = require( 'fs' );
 const { migrateCharacterData } = require( "./migrations/character-database-migration" );
 const { normalizeServerName, thjServerName } = require( "../utilities/server-names" );
+const { parseLogFileName } = require( "../utilities/log-file-names" );
 
 /** @type {((character: CharacterModel) => void)[]} */
 var onCreatedHandlers = [];
@@ -549,23 +550,24 @@ class CharacterDatabaseStore extends Store {
         if ( fs.existsSync( logsPath ) ) {
             var files = await fs.promises.readdir( logsPath );
             files.forEach( file => {
-                let results = /eqlog_(?<Character>.*)_(?<Server>[a-z]*)\.txt$/gi.exec( file );
-                if ( results != null && results?.groups?.Character != null && results?.groups?.Server != null ) {
-                    const thj = results.groups.Server.toLowerCase() === 'thj';
+                // Only Daybreak and THJ logs are listed here, as before.
+                const log = parseLogFileName( file );
+                if ( log?.kind === 'daybreak' || log?.kind === 'thj' ) {
+                    const thj = log.kind === 'thj';
                     // The upper-case name is only the heading the list groups
                     // characters under; the character stores the normal form,
                     // the same as every other character on that server.
-                    const key = thj ? thjServerName : results.groups.Server.toUpperCase();
+                    const key = thj ? thjServerName : log.server.toUpperCase();
                     if ( dictionary[ key ] == null ) {
                         dictionary[ key ] = [];
                     }
                     let option = {};
 
-                    option.name = results.groups.Character;
-                    option.server = normalizeServerName( results.groups.Server );
+                    option.name = log.character;
+                    option.server = normalizeServerName( log.server );
                     option.logFile = `${logsPath}\\${file}`;
                     option.thj = thj === true;
-                    option.daybreak = thj === false && results.groups.Server !== 'p99';
+                    option.daybreak = thj === false && log.server !== 'p99';
                     option.characterId = this.findCharacterIdByLogFile( option.logFile );
                     
                     dictionary[ key ].push( option );

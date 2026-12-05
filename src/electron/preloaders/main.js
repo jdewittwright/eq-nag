@@ -5,6 +5,7 @@ const { DateUtilities } = require( '../utilities/dates' );
 const StyleSheetUtil = require( '../utilities/style-sheet' );
 const NumberUtilities = require( '../utilities/numbers' );
 const { pSBCr, pSBC, RGB_Linear_Blend, RGB_Linear_Shade, RGB_Log_Blend, RGB_Log_Shade } = require( '../utilities/colors' );
+const { parseLogFileName } = require( '../utilities/log-file-names' );
 
 const channelPrefixes = [
     'app',
@@ -124,4 +125,5 @@ contextBridge.exposeInMainWorld( 'api', {
     getPathForFile: ( file ) => {
         return webUtils.getPathForFile( file );
     },
+    parseLogFileName: ( filePath ) => parseLogFileName( filePath ),
 } );

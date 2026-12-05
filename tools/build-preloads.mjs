@@ -14,7 +14,7 @@ const root = path.resolve( path.dirname( fileURLToPath( import.meta.url ) ), '..
 const preloaders = path.join( root, 'src', 'electron', 'preloaders' );
 
 // The preloads of the sandboxed windows.  The log watchers, combat watcher,
-// log backup and death recap need Node, so they load their preloads as they are.
+// and death recap need Node, so they load their preloads as they are.
 const sandboxed = [ 'main', 'renderer', 'scraper-eqsr' ];
 
 const result = await esbuild.build( {

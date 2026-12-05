@@ -5,7 +5,8 @@ const path = require( 'path' );
 const fs = require( 'fs' );
 const { SharedTriggerPermissions } = require( './models/sharing-service' );
 const { FctStylesModel } = require( './models/fct' );
-const { StyleProperties, LogMaintenanceRules, LogMaintenanceHistory, UserPreferencesStoreModel } = require( './models/common' );
+const { StyleProperties, LogMaintenanceRules, UserPreferencesStoreModel } = require( './models/common' );
+const { logBackupSchedule } = require( '../utilities/log-schedule' );
 const archiver = require( 'archiver' );
 const FsUtilities = require( '../utilities/file-system' );
 const LogBootstrapper = require( "../log-bootstrap" );
@@ -32,6 +33,9 @@ const possibleEqFolders = [
 
 /** @type {(() => void)[]} */
 const prefChangeListeners = [];
+
+/** How many log backups the history keeps. */
+const logMaintenanceHistoryLimit = 50;
 
 const defaultLogFileSizeMb = 100;
 const defaultLogMaintenanceDelaySeconds = 20;
@@ -460,22 +464,35 @@ class UserPreferencesStore extends Store {
         return this.#data.logMaintenanceRules ? this.#data.logMaintenanceRules : new LogMaintenanceRules();
     }
     set logMaintenanceRules( val ) {
+        const schedule = logBackupSchedule( val );
+        if ( schedule != null && schedule !== logBackupSchedule( this.#data.logMaintenanceRules ) ) {
+            // A new schedule starts from now, so times before it don't count as missed.
+            this.#data.lastScheduledLogBackup = new Date().toISOString();
+        }
         this.#data.logMaintenanceRules = val;
         this.storeDataFile( this.#data );
     }
 
-    /** @type {Date[]} The last date the scheduler has executed log maintenance. */
+    /** @type {import('./models/common').LogMaintenanceHistory[]} The latest log backups, oldest first. */
     get logMaintenanceHistory() {
-        return this.#data.logMaintenanceHistory ? this.#data.logMaintenanceHistory : [];
-    }
-    set logMaintenanceHistory( val ) {
-        this.#data.logMaintenanceHistory = val;
-        this.storeDataFile( this.#data );
+        // Entries from before Nag kept the details have no start time. The data
+        // migration removes them.
+        return ( this.#data.logMaintenanceHistory ?? [] ).filter( entry => entry.startedAt != null );
     }
 
-    /** @type {Date} The last date the scheduler has executed log maintenance. */
-    get lastMaintenanceCycleDate() {
-        return this.#data.logMaintenanceHistory?.length > 0 ? new Date( this.#data.logMaintenanceHistory[ this.#data.logMaintenanceHistory.length - 1 ].timestamp ) : null;
+    /**
+     * When the last scheduled log backup was due, or when the schedule was last
+     * changed.
+     *
+     * @type {Date | null}
+     */
+    get lastScheduledLogBackup() {
+        const last = this.#data.lastScheduledLogBackup;
+        return last != null ? new Date( last ) : null;
+    }
+    set lastScheduledLogBackup( val ) {
+        this.#data.lastScheduledLogBackup = val?.toISOString() ?? null;
+        this.storeDataFile( this.#data );
     }
 
     /** @type {boolean} */
@@ -640,22 +657,33 @@ class UserPreferencesStore extends Store {
 
 
     /**
-     * Adds a new log maintenance history event.
-     * 
-     * @param {Date} timestamp The timestamp of the log.
-     * @param {string} logSchedule The event's cron schedule.
-     * @param {boolean} success True if the backup succeeded.
+     * Adds a log backup to the history, and drops the oldest if there are too many.
+     *
+     * @returns {boolean} False if it only repeats failures that are already in the history.
+     *
+     * @param {import('./models/common').LogMaintenanceHistory} entry The backup.
+     * @param {object} [options]
+     * @param {boolean} [options.isRetry] True if Nag keeps trying this backup while it fails.
      */
-    addLogMaintenanceHistory( timestamp, logSchedule, success ) {
+    addLogMaintenanceHistory( entry, { isRetry = false } = {} ) {
 
-        let d = new LogMaintenanceHistory();
-        d.timestamp = timestamp;
-        d.logSchedule = logSchedule;
-        d.success = success;
+        const history = this.#data.logMaintenanceHistory ?? [];
 
-        this.#data.logMaintenanceHistory = this.#data.logMaintenanceHistory ? this.#data.logMaintenanceHistory : [];
-        this.#data.logMaintenanceHistory.push( d );
+        // A backup can be tried again every few minutes while it fails, for example
+        // because a network drive is disconnected. That doesn't add an entry each
+        // time, so it doesn't push everything else out of the history. Each log is
+        // compared with its own latest entry, since logs can take turns failing.
+        const latest = entry.logs.map( log => history.findLast( e => e.logs?.some( l => l.source === log.source ) ) );
+        const repeats = isRetry && entry.logs.every( ( log, i ) => log.error != null && latest[ i ]?.logs.some( l => l.source === log.source && l.error === log.error ) );
+        if ( repeats ) {
+            latest.forEach( e => e.endedAt = entry.endedAt );
+        } else {
+            history.push( entry );
+        }
+
+        this.#data.logMaintenanceHistory = history.slice( -logMaintenanceHistoryLimit );
         this.storeDataFile( this.#data );
+        return !repeats;
     }
 
 

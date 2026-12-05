@@ -250,92 +250,33 @@ export class NewCharacterDialogComponent implements OnInit {
             const characterLogPath = window.api.getPathForFile( this.fileSelector.nativeElement.files[ 0 ] );
             const eqInstallFolder: string = characterLogPath.split( '\\Logs' )[ 0 ];
 
-            // eqlog_Erythor_thj.txt
-            let thj = /eqlog_(?<Character>.*)_thj\.txt$/gi.exec( characterLogPath );
-            if ( thj != null && thj?.groups?.Character != null ) {
+            // eqlog_Name_server.txt, eqlog_Name_P1999Green.txt, eqlog_Name_project1999.txt,
+            // eqlog_Name_pq.proj.txt or eqlog_Name_thj.txt.
+            const log = window.api.parseLogFileName( characterLogPath );
+            if ( log != null ) {
 
                 let option: CharacterModel = new CharacterModel();
 
-                option.name = thj.groups.Character;
-                option.server = 'The Heroes Journey';
+                option.name = log.character;
                 option.logFile = `${characterLogPath}`;
-                option.takp = false;
-                option.p99 = false;
-                option.daybreak = false;
-                option.thj = true;
+                option.daybreak = log.kind === 'daybreak';
+                option.p99 = log.kind === 'p99';
+                option.takp = log.kind === 'takp';
+                option.thj = log.kind === 'thj';
+
+                if ( log.kind === 'thj' ) {
+                    option.server = 'The Heroes Journey';
+                } else if ( log.kind === 'takp' ) {
+                    option.server = 'quarm'; // TODO: Find where this is used to display a value.
+                } else {
+                    option.server = log.server;
+                }
 
                 this.model = option;
 
-            }
-
-            let results = /eqlog_(?<Character>.*)_(?<Server>[a-z]*)\.txt$/gi.exec( characterLogPath );
-            if ( results != null && results?.groups?.Character != null && results?.groups?.Server != null ) {
-
-                let option: CharacterModel = new CharacterModel();
-
-                option.name = results.groups.Character;
-                option.server = results.groups.Server;
-                option.logFile = `${characterLogPath}`;
-                option.takp = false;
-                option.p99 = false;
-                option.daybreak = true;
-                option.thj = false;
-
-                this.model = option;
-
-                this.ipcService.setEqInstallFolder( eqInstallFolder );
-            }
-
-            let p99Results = /eqlog_(?<Character>.*)_P1999(?<Server>[a-z]*)\.txt$/gi.exec( characterLogPath );
-            if ( p99Results != null && p99Results?.groups?.Character != null && p99Results?.groups?.Server != null ) {
-
-                let option: CharacterModel = new CharacterModel();
-
-                option.name = p99Results.groups.Character;
-                option.server = p99Results.groups.Server;
-                option.logFile = `${characterLogPath}`;
-                option.takp = false;
-                option.p99 = true;
-                option.daybreak = false;
-                option.thj = false;
-
-                this.model = option;
-
-            }
-            
-            let p99Special = /eqlog_(?<Character>.*)_project1999\.txt$/gi.exec( characterLogPath );
-            if ( p99Special != null && p99Special?.groups?.Character != null ) {
-
-                let option: CharacterModel = new CharacterModel();
-
-                option.name = p99Special.groups.Character;
-                option.server = 'project1999';
-                option.logFile = `${characterLogPath}`;
-                option.takp = false;
-                option.p99 = true;
-                option.daybreak = false;
-                option.thj = false;
-
-                this.model = option;
-
-            }
-
-            // eqlog_Testname_pq.proj.txt
-            let quarm = /eqlog_(?<Character>.*)_pq\.proj\.txt$/gi.exec( characterLogPath );
-            if ( quarm != null && quarm?.groups?.Character != null ) {
-
-                let option: CharacterModel = new CharacterModel();
-
-                option.name = quarm.groups.Character;
-                option.server = 'quarm'; // TODO: Find where this is used to display a value.
-                option.logFile = `${characterLogPath}`;
-                option.takp = true;
-                option.p99 = false;
-                option.daybreak = false;
-                option.thj = false;
-
-                this.model = option;
-
+                if ( log.kind === 'daybreak' ) {
+                    this.ipcService.setEqInstallFolder( eqInstallFolder );
+                }
             }
 
             if ( this.model == undefined ) {

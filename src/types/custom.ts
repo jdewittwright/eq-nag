@@ -10,6 +10,12 @@ export class WindowApi {
     close: () => void;
     setVersionNumberViewed: ( version: string ) => void;
     getPathForFile: ( file: File ) => string;
+    /**
+     * Returns the character and server from an EverQuest log file's name or
+     * path, or null if it isn't a log file name. See
+     * src/electron/utilities/log-file-names.js.
+     */
+    parseLogFileName: ( filePath: string ) => { character: string, server: string, kind: 'daybreak' | 'p99' | 'takp' | 'thj' } | null;
     utils: {
         dates: {
             /**

@@ -6,11 +6,13 @@ const CharacterDatabaseStore = require( './data/character-database' );
 const { CharacterModel } = require( './data/models/character' );
 const _ = require( 'lodash' );
 const UserPreferencesStore = require( "./data/user-preferences" );
-const FsUtilities = require( "./utilities/file-system" );
 const log = require( 'electron-log' );
 const ForwardRef = require( './forward-ref' );
-const { LogMaintenancePlanTypes, LogMaintenanceRules, ArchiveFilePrefix, SimulationProgress } = require( "./data/models/common" );
+const { SimulationProgress } = require( "./data/models/common" );
 const { isSuspect } = require( "./utilities/regex-safety" );
+const { LogArchiver } = require( "./log-archiver" );
+const { registerLogBackupHandlers } = require( "./log-backup-ipc" );
+const { LogMaintenance } = require( "./log-maintenance" );
 const CombatDatabase = require( "./data/combat-database" );
 const customAlphabet = require( 'nanoid' ).customAlphabet;
 const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -31,12 +33,6 @@ class LogWatcherMeta {
 
     /** @type {CharacterModel} */
     model;
-
-    /** @type {() => void} */
-    interrupt;
-
-    /** @type {() => void} */
-    start;
 
     /** @type {number} */
     intervalId;
@@ -101,29 +97,24 @@ const killAfterNAttempts = killTime / checkInterval;
 
 class LogBootstrapper {
 
-    /** @type {UserPreferencesStore} */
-    #userPreferences;
-
-    // /** @type {{logFile: string, callback: () => void}[]} */
-    /** @type {{logFile: string, size: number}[]} */
-    #filesForArchive = [];
-
-    /** @type {BrowserWindow} */
-    #logBackupWindow = null;
+    /** @type {LogMaintenance} */
+    #maintenance = null;
 
     /** @type {boolean} */
-    #isDev = false;
-
-    /** @type {number} */
-    #backupWaitId = null;
-
-    /** @type {boolean]} */
     get isBackupProcessing() {
-        return this.#logBackupWindow != null;
+        return this.#maintenance?.isBusy === true;
+    }
+
+    /** Waits until no log backup is going or waiting. */
+    async whenBackupDone() {
+        await this.#maintenance?.whenIdle();
     }
 
     /** @type {(character: string) => void} */
     onLogWatcherWindowClosed = undefined;
+
+    /** @type {(entry: import('./data/models/common').LogMaintenanceHistory) => void} Called when there's a failed log backup to tell the user about. */
+    onLogBackupFailed = undefined;
 
 
 
@@ -148,9 +139,38 @@ class LogBootstrapper {
     boostrapLogWatchers( mainWindowRef, isDev, characterDatabase, sendTick, userPreferences, appLogException, combatDb ) {
 
         mainWinRef = mainWindowRef;
-        this.#userPreferences = userPreferences;
-        this.#isDev = isDev;
-        const $this = this;
+        const archiver = new LogArchiver( {
+            isDev,
+            log,
+            onProgress: progress => {
+                const mainWindow = mainWindowRef?.reference;
+                if ( mainWindow && !mainWindow.isDestroyed() ) {
+                    mainWindow.webContents.send( 'archive:progress', progress );
+                }
+            },
+        } );
+        this.#maintenance = new LogMaintenance( {
+            preferences: userPreferences,
+            archiver,
+            log,
+            getLogFiles: () => characterDatabase.getAll().map( chr => chr.logFile ),
+            onRenamed: logFile => {
+                // The new log starts from empty, so nothing in it has been read.
+                for ( const meta of Object.values( logWatchers ) ) {
+                    if ( meta.logFile?.toLowerCase() === logFile.toLowerCase() ) {
+                        meta.logSize = 0;
+                    }
+                }
+            },
+            onFinished: () => {
+                const mainWindow = mainWindowRef?.reference;
+                if ( mainWindow && !mainWindow.isDestroyed() ) {
+                    mainWindow.webContents.send( 'log:backup:history', userPreferences.logMaintenanceHistory );
+                }
+            },
+            onFailed: entry => this.onLogBackupFailed?.( entry ),
+        } );
+        registerLogBackupHandlers( userPreferences, () => this.backUpLogsNow() );
 
         ipcMain.on( 'app:clear-log-history', ( event ) => {
             for ( let key in logWatchers ) {
@@ -325,7 +345,7 @@ class LogBootstrapper {
                     let _stats = fs.existsSync( _chr.logFile ) ? fs.statSync( _chr.logFile ) : null;
 
                     // If the window has not been engaged, then open it. // TODO: Start up a log watcher when simulating. Even allow a charcter to be selected from a list.
-                    logWatchers[ _chr.characterId ].window = startLogWatcherWindow( _chr.logFile, isDev, sendTick, _chr, logWatchers[ _chr.characterId ].logSize > _stats.size ? 0 : logWatchers[ _chr.characterId ].logSize );
+                    logWatchers[ _chr.characterId ].window = startLogWatcherWindow( _chr.logFile, isDev, sendTick, _chr, logWatchers[ _chr.characterId ].logSize > ( _stats?.size ?? 0 ) ? 0 : logWatchers[ _chr.characterId ].logSize );
             
                     // Notify the main window.
                     mainWindowRef.reference.webContents.send( 'log:character:activated', _chr.characterId );
@@ -364,7 +384,7 @@ class LogBootstrapper {
                     let _stats = fs.existsSync( _chr.logFile ) ? fs.statSync( _chr.logFile ) : null;
 
                     // If the window has not been engaged, then open it. // TODO: Start up a log watcher when simulating. Even allow a charcter to be selected from a list.
-                    logWatchers[ _chr.characterId ].window = startLogWatcherWindow( _chr.logFile, isDev, sendTick, _chr, logWatchers[ _chr.characterId ].logSize > _stats.size ? 0 : logWatchers[ _chr.characterId ].logSize );
+                    logWatchers[ _chr.characterId ].window = startLogWatcherWindow( _chr.logFile, isDev, sendTick, _chr, logWatchers[ _chr.characterId ].logSize > ( _stats?.size ?? 0 ) ? 0 : logWatchers[ _chr.characterId ].logSize );
                 
                     // Notify the main window.
                     mainWindowRef.reference.webContents.send( 'log:character:activated', _chr.characterId );
@@ -458,13 +478,11 @@ class LogBootstrapper {
             async ( event, characterId ) => {
                 const character = characterDatabase.find( characterId );
                 if ( character ) {
-                    let _stats = await FsUtilities.existsAsync( character.logFile ) ? await fsp.stat( character.logFile ) : null;
-                    if ( _stats == null ) {
-                        appLogException( new Error( `Log file not found: ${character.logFile}` ), true );
-                        return;
-                    }
+                    // A missing log is normal after a backup, until EverQuest writes its next
+                    // line. The combat watcher waits for it, and reads it from its start.
+                    let _stats = await fsp.stat( character.logFile ).catch( () => null );
                     userSelectedCombatWatcher = true;
-                    changeCombatCharacter( character, _stats.size, sendTick );
+                    changeCombatCharacter( character, _stats?.size ?? 0, sendTick );
                 }
             } );
         
@@ -535,6 +553,7 @@ class LogBootstrapper {
             } );
 
         startCombatWatcherWindow( isDev );
+        this.#maintenance.start();
     }
 
 
@@ -547,157 +566,12 @@ class LogBootstrapper {
 
 
     /**
-     * Adds the given log file to the backup list and checks if backups can start.
-     * 
-     * @param {string} logFile The full path to the log file.
-     * @param {number} fileSize The current file size.
+     * Archives every watched log that isn't empty.
+     *
+     * @returns {Promise<import('./log-archiver').ArchiveResult>} Which logs were archived, and which weren't. It never rejects.
      */
-    #addToArchive( logFile, fileSize ) {
-
-        this.#filesForArchive.push( { logFile: logFile, size: fileSize } );
-
-        if ( this.#backupWaitId > 0 ) {
-            clearTimeout( this.#backupWaitId );
-        }
-
-        this.#backupWaitId = setTimeout( () => {
-            this.#waitForArchive();
-        }, checkInterval + 1000 );
-
-    }
-
-
-
-
-
-
-
-
-
-
-    /**
-     * Checks for an active archive process to complete before beginning a new 
-     * one.
-     */
-    #waitForArchive() {
-
-        if ( this.#logBackupWindow == null ) {
-
-            this.#logBackupWindow = startLogBackup( this.#filesForArchive.map( f => f.logFile ), this.#userPreferences.everquestInstallFolder, this.#isDev, null, this.#userPreferences.logMaintenanceHistory?.length ?? 0 );
-
-            // Reset the archive files.
-            this.#filesForArchive = [];
-            
-            this.#logBackupWindow.on( 'closed', () => {
-                this.#userPreferences.addLogMaintenanceHistory( new Date(), 'Backup by Size', true );
-                this.#logBackupWindow = null;
-            } );
-
-        } else if ( this.#filesForArchive?.length > 0 ) {
-            this.#backupWaitId = setTimeout( () => this.#waitForArchive(), checkInterval + 1000 );
-        } else {
-            
-        }
-
-    }
-
-
-
-
-
-
-
-
-
-
-    /**
-     * Starts the backup process for all tracked log files.
-     * @param {LogMaintenanceRules} logMaintenanceRules The log maintenance rules.
-     * @param {number} backupIndex The index of this backup event in the history.
-     */
-    backupLogFiles( logMaintenanceRules, backupIndex ) {
-
-        let p = new Promise( async ( resolve, reject ) => {
-            
-            try {
-                
-                /** @type {string[]} */
-                let logFiles = [];
-                
-                // Stop all running watchers and add to the archive queue
-                for ( let characterId in logWatchers ) {
-                    if ( logWatchers.hasOwnProperty( characterId ) ) {
-                        logWatchers[ characterId ].interrupt();
-                
-                        // Lets only operate on existing files. This operation is
-                        // executed outside the check loop, we need to ensure that the 
-                        // file actually exists.
-                        if ( await FsUtilities.existsAsync( logWatchers[ characterId ].logFile ) ) {
-                    
-                            logWatchers[ characterId ].window?.webContents.send( 'log:backup-started' );
-                            // First, let's rename the log file with the archive prefix.
-                            const logFilePath = FsUtilities.Path.prependFilename( logWatchers[ characterId ].logFile, ArchiveFilePrefix );
-                            await fsp.rename( logWatchers[ characterId ].logFile, logFilePath );
-                            await fsp.writeFile( logWatchers[ characterId ].logFile, '' );
-                
-                            // Next, let's reset the current log file size.
-                            log.info( `LogBootstrap > Log file renamed to: ${logFilePath}` );
-                            logWatchers[ characterId ].logSize = 0;
-
-                            // Finally, add it to the list of files to archive.
-                            logFiles.push( logFilePath );
-
-                        }
-                    }
-                }
-
-                if ( logFiles.length === 0 ) {
-                    log.info( 'LogBootstrap > No log files to backup, exiting.' );
-                    resolve();
-                    return;
-                }
-
-                ipcMain.on( 'log:backup:critical-failure', ( event, error ) => {
-                    if ( this.#logBackupWindow ) {
-                        this.#logBackupWindow.close();
-                        this.#logBackupWindow = null;
-                    }
-    
-                    reject( error );
-                } );
-
-                this.#logBackupWindow = startLogBackup( logFiles, this.#userPreferences.everquestInstallFolder, this.#isDev, logMaintenanceRules.logSchedule.dayOfWeek, backupIndex ?? 0 );
-
-                // Reset the archive files.
-                this.#filesForArchive = [];
-        
-                this.#logBackupWindow.on( 'closed', () => {
-                    ipcMain.removeAllListeners( 'log:backup:critical-failure' );
-                    this.#logBackupWindow = null;
-                    resolve();
-                } );
-        
-                // Once the files have been renamed and the backup process has started,
-                // let's restart the watchers.
-                for ( let characterId in logWatchers ) {
-                    if ( logWatchers.hasOwnProperty( characterId ) ) {
-                        logWatchers[ characterId ].start();
-                    }
-                }
-                
-            } catch ( error ) {
-                
-                if ( this.#logBackupWindow ) {
-                    this.#logBackupWindow.close();
-                    this.#logBackupWindow = null;
-                }
-
-                reject( error );
-            }
-
-        } );
-
-        return p;
+    backUpLogsNow() {
+        return this.#maintenance.backUpNow();
     }
 
 
@@ -720,7 +594,7 @@ class LogBootstrapper {
      */
     async startWatcher( mainWindowRef, chr, isDev, characterDatabase, sendTick ) {
         let characterId = chr.characterId;
-        let startingStats = await FsUtilities.existsAsync( chr.logFile ) ? await fsp.stat( chr.logFile ) : null;
+        let startingStats = await fsp.stat( chr.logFile ).catch( () => null );
         logWatchers[ characterId ] = {
             /** @type {BrowserWindow} */
             window: null,
@@ -728,53 +602,14 @@ class LogBootstrapper {
             logSize: startingStats == null ? 0 : startingStats.size,
             nullAttemptCount: 0,
             model: chr,
-            interrupt: () => {
-                clearInterval( logWatchers[ characterId ].intervalId );
-            },
-            start: () => {
-                waitForLogFile().then( () => { } );
-            }
         };
-
-        const waitForLogFile = async () => {
-            if ( await FsUtilities.existsAsync( chr.logFile ) ) {
-                // Log file's back, let's start watching again.
-                logWatchers[ characterId ].intervalId = setInterval( () => checkFn().then( () => { } ), checkInterval );
-                
-            } else {
-                setTimeout( () => waitForLogFile().then( () => { } ), checkInterval );
-            }
-        }
-
-        /**
-         * Starts the backup for the current character file.
-         * 
-         * @param {number} fileSize The file size.
-         */
-        const backupFn = async ( fileSize ) => {
-            log.info( `LogBootstrap > Initializing backup for: ${chr.logFile} by size.` );
-
-            if ( logWatchers[ characterId ].window ) {
-                logWatchers[ characterId ].window.webContents.send( 'log:backup-started' );
-            }
-            // First, let's rename the log file with a timestamp.
-            const logFilePath = FsUtilities.Path.prependFilename( chr.logFile, ArchiveFilePrefix );
-            await fsp.rename( chr.logFile, logFilePath );
-            await fsp.writeFile( chr.logFile, '' );
-            
-            log.info( `LogBootstrap > Log file renamed to: ${logFilePath}` );
-            logWatchers[ characterId ].logSize = 0;
-
-            this.#addToArchive( logFilePath, fileSize );
-            
-            waitForLogFile().then( () => { } );
-        }
 
         const checkFn = async () => {
 
             // Ensure we have the latest information.
             let _chr = characterDatabase.find( characterId );
-            let _stats = await FsUtilities.existsAsync( chr.logFile ) ? await fsp.stat( _chr.logFile ) : null;
+            // The log is missing after a backup, until EverQuest writes its next line.
+            let _stats = await fsp.stat( _chr.logFile ).catch( () => null );
             
             if ( _chr.logFile !== logWatchers[ characterId ].logFile ) {
 
@@ -791,9 +626,6 @@ class LogBootstrapper {
                 }
 
             }
-
-            let enableLogFileMaintenance = this.#userPreferences.logMaintenanceRules?.enableLogFileMaintenance === true;
-            let enableLogFileMaintenanceBySize = enableLogFileMaintenance && this.#userPreferences.logMaintenanceRules.maintenancePlan === LogMaintenancePlanTypes.BySize && +( this.#userPreferences.logMaintenanceRules?.maxLogFileSizeMb ?? 0 ) > 0;
 
             if ( _stats != null && _stats.size !== logWatchers[ characterId ].logSize ) {
 
@@ -847,20 +679,12 @@ class LogBootstrapper {
                 }
             }
 
-            // 2e-2 => 20KB
-            // this.#userPreferences.logMaintenanceRules?.maxLogFileSizeMb
-            if ( enableLogFileMaintenanceBySize && _stats != null && this.#userPreferences.everquestInstallFolder?.length > 0 && _stats.size / ( 1024 * 1024 ) > this.#userPreferences.logMaintenanceRules?.maxLogFileSizeMb ) {
-                
-                // Clear the watch interval.
-                clearInterval( logWatchers[ characterId ].intervalId );
-
-                // Execute the backup function.
-                backupFn( _stats.size );
-
-            }
-            
             logWatchers[ characterId ].model = _chr;
             logWatchers[ characterId ].logSize = _stats == null ? 0 : _stats.size;
+
+            if ( _stats != null ) {
+                this.#maintenance.checkSize( _chr.logFile, _stats.size );
+            }
 
         }
 
@@ -904,7 +728,11 @@ class LogBootstrapper {
         }
 
         await this.closeCombatWatcher();
-        
+
+        // Ends a running log backup. Logs it hadn't finished are picked up when
+        // Nag starts again.
+        this.#maintenance?.stop();
+
     }
 
 
@@ -1022,14 +850,15 @@ class LogBootstrapper {
 
 
 /**
- * The settings for the hidden windows that watch logs and back them up.
+ * The settings for the hidden windows that watch logs.  (Log backups run in a
+ * utilityProcess instead; see log-archiver.js.)
  *
  * Their code runs in a preload, which keeps Node access, while the page itself
  * gets none: context isolation keeps the page from reaching the preload, and
  * the pages load no scripts.  Chat lines come from other players, so anything
  * that ends up in these pages' DOM can't run code with Node access.
  *
- * @param {'log-watcher' | 'combat-watcher' | 'log-backup'} worker The worker's preload name.
+ * @param {'log-watcher' | 'combat-watcher'} worker The worker's preload name.
  * @param {boolean} isDev Allows the dev tools if true.
  * @returns {Electron.WebPreferences}
  */
@@ -1040,6 +869,10 @@ function workerWebPreferences( worker, isDev ) {
         // The preload needs Node to read the log files, which the sandbox would block.
         sandbox: false,
         webSecurity: true,
+        // Otherwise Chromium limits their timers to once a second while the windows
+        // are covered or minimized, which delays every trigger.  In development the
+        // windows are shown, so EverQuest covers them.
+        backgroundThrottling: false,
         preload: path.join( __dirname, 'preloaders', `${worker}.js` ),
         devTools: isDev === true,
     };
@@ -1294,36 +1127,6 @@ function changeCombatCharacter( character, logPosition, sendTick ) {
 
 
 
-/**
- * Spins up a new log backup window to backup the specified log files.
- * 
- * @param {string[]} logFiles 
- * @param {string} everquestInstallFolder
- * @param {boolean} isDev
- * @param {number[]|null} daysOfWeek
- * @param {number} backupIndex
- */
-function startLogBackup( logFiles, everquestInstallFolder, isDev, daysOfWeek, backupIndex ) {
-    
-    let logBackupWindow = new BrowserWindow( {
-        show: isDev === true,
-        webPreferences: workerWebPreferences( 'log-backup', isDev ),
-    } );
-
-    if ( isDev ) {
-        logBackupWindow.webContents.openDevTools( { mode: 'undocked' } );
-    }
-    // URLSearchParams encodes every value, so paths containing &, #, + or % arrive intact.
-    const query = new URLSearchParams( {
-        logFiles: JSON.stringify( logFiles ),
-        eqFolder: everquestInstallFolder ?? '',
-        daysOfWeek: JSON.stringify( daysOfWeek ?? [] ),
-        i: `${backupIndex}`,
-    } );
-    logBackupWindow.loadURL( `file://${__dirname}/threads/log-backup.html?${query}` );
-
-    return logBackupWindow;
-}
 
 
 

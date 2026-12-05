@@ -3,7 +3,7 @@ import type * as Electron from 'electron';
 import type { UpdateInfo } from 'electron-updater';
 import { Observable, Observer, Subject } from 'rxjs';
 import { map, catchError } from 'rxjs/operators';
-import { DataTickModel, DkpEntryModel, TriggerModel, OverlayWindowModel, ActionTypes, FocusEffectSettings, CharacterModel, BasicError, TriggerFolder, FileModel, Tag, PackageFileModel, FctStylesModel, OverlayBoundsChangedEventArgs, DialogEventArgs, QuickShareMetaModel, ShareFileExportResult, ShareFileImportResult, ShareFileType, LogFileLocation, IpcMessage, DeathRecapPreferences, Progress, QuitFailureData, DuplicateTriggerAction, ScrapedSpell, ScrapedClickEffect, TriggerParseHistoryModel, SimulationProgress, FctCombatGroup, CombatTypes, StylePropertiesModel, CombatAnimations, TriggersProfileModel, ConsoleMessageModel, LogTypes, ServerCombatModel, ProgressModel, RenderTokenModel, TokenChangeModel } from './core.model';
+import { DataTickModel, DkpEntryModel, TriggerModel, OverlayWindowModel, ActionTypes, FocusEffectSettings, CharacterModel, BasicError, TriggerFolder, FileModel, Tag, PackageFileModel, FctStylesModel, OverlayBoundsChangedEventArgs, DialogEventArgs, QuickShareMetaModel, ShareFileExportResult, ShareFileImportResult, ShareFileType, LogFileLocation, IpcMessage, DeathRecapPreferences, Progress, QuitFailureData, DuplicateTriggerAction, ScrapedSpell, ScrapedClickEffect, TriggerParseHistoryModel, SimulationProgress, FctCombatGroup, CombatTypes, StylePropertiesModel, CombatAnimations, TriggersProfileModel, ConsoleMessageModel, LogTypes, ServerCombatModel, ProgressModel, RenderTokenModel, TokenChangeModel, ArchiveFolderCheck, LogMaintenanceHistory } from './core.model';
 import { GinaConfiguration, GinaTriggerGroups } from './gina.model';
 import { ColorUtility } from './utilities';
 import { nagId } from './core/nag-id.util';
@@ -382,6 +382,79 @@ export class IpcService {
     }
 
     /**
+     * Returns the latest log backups, oldest first, and again after each backup.
+     */
+    public watchLogBackupHistory(): Observable<LogMaintenanceHistory[]> {
+        return new Observable<LogMaintenanceHistory[]>( observer => {
+            window.api.ipc.on( 'log:backup:history', ( event: any, history: LogMaintenanceHistory[] ) => {
+                this.ngZone.run( () => observer.next( history ) );
+            } );
+            window.api.ipc.invoke<LogMaintenanceHistory[]>( 'log:backup:history' )
+                .then( history => this.ngZone.run( () => observer.next( history ) ) );
+        } );
+    }
+
+    /**
+     * Returns a value each time the user clicks the notification for a failed
+     * log backup.
+     */
+    public onShowLogBackupHistory(): Observable<void> {
+        return new Observable<void>( observer => {
+            window.api.ipc.on( 'log:backup:show-history', () => this.ngZone.run( () => observer.next() ) );
+        } );
+    }
+
+    /**
+     * Archives every watched log that isn't empty.
+     *
+     * @returns Returns how many logs were archived, and how many weren't.
+     */
+    public backUpLogsNow(): Observable<{ archived: number, failed: number }> {
+        return this.invokeOnce( 'log:backup:now' );
+    }
+
+    /**
+     * Returns the folder log archives go in when none is chosen, or null if
+     * that's each log's own folder.
+     */
+    public getDefaultArchiveFolder(): Observable<string | null> {
+        return this.invokeOnce( 'log:backup:default-folder' );
+    }
+
+    /**
+     * Checks that log archives can be written to a folder.
+     *
+     * @param folder The full path of the folder.
+     * @param create Creates the folder if it doesn't exist.
+     */
+    public checkArchiveFolder( folder: string, create: boolean = false ): Observable<ArchiveFolderCheck> {
+        return this.invokeOnce( 'log:backup:check-folder', { folder, create } );
+    }
+
+    /**
+     * Asks the user for the folder log archives go in.
+     *
+     * @returns Returns the folder, or null if the user cancelled.
+     *
+     * @param current The folder to start in.
+     */
+    public browseForArchiveFolder( current: string ): Observable<string | null> {
+        return this.invokeOnce( 'log:backup:browse', current );
+    }
+
+    /** Calls the main process, and returns its reply. */
+    private invokeOnce<T>( channel: string, ...args: any[] ): Observable<T> {
+        return new Observable<T>( observer => {
+            window.api.ipc.invoke<T>( channel, ...args )
+                .then( result => this.ngZone.run( () => {
+                    observer.next( result );
+                    observer.complete();
+                } ) )
+                .catch( error => this.ngZone.run( () => observer.error( error ) ) );
+        } );
+    }
+
+    /**
      * Returns a backup progress when backup emits a progress update.
      */
     public onBackupProgress(): Observable<Progress> {
@@ -708,6 +781,13 @@ export class IpcService {
 
     public quitApp( forceQuit: boolean = false ): void {
         window.api.ipc.send( 'app:quit', forceQuit === true ? true : false );
+    }
+
+    /**
+     * Quits Nag as soon as no log backup is running.
+     */
+    public quitAfterBackup(): void {
+        window.api.ipc.send( 'app:quit:after-backup' );
     }
 
     public minimizeApp(): void {

@@ -1625,11 +1625,49 @@ export class LogMaintenanceRules {
 
     public enableLogFileMaintenance: boolean = false;
     public maintenancePlan: LogMaintenancePlanTypes = LogMaintenancePlanTypes.BySize;
-    public includeAllWatched: boolean = true;
-    public includeLogFiles: string[] = [];
-    public excludeLogFiles: string[] = [];
     public logSchedule: ScheduledTask | null;
     public maxLogFileSizeMb: number = 50;
+    /** The folder the archives go in. Empty means the default. */
+    public destination: string = '';
+
+}
+
+/** One log in a backup. */
+export interface LogMaintenanceHistoryLog {
+
+    /** The log's full path, before it was renamed for the backup. */
+    source: string;
+    /** The zip's full path, or null if the backup failed. */
+    output: string | null;
+    /** The log's size in bytes. */
+    size: number | null;
+    /** The zip's size in bytes. */
+    archivedSize: number | null;
+    /** What went wrong, or null if the backup worked. */
+    error: string | null;
+
+}
+
+/** One backup, of one or more logs. */
+export interface LogMaintenanceHistory {
+
+    startedAt: string;
+    endedAt: string;
+    /** What started the backup. */
+    trigger: 'size' | 'schedule' | 'now' | 'startup';
+    logs: LogMaintenanceHistoryLog[];
+
+}
+
+/** Whether log archives can be written to a folder. */
+export interface ArchiveFolderCheck {
+
+    /** Missing means the folder doesn't exist, and could be created. */
+    status: 'ok' | 'missing' | 'invalid';
+    /** The folder's path, tidied up. */
+    folder: string;
+    /** What's wrong, unless the status is ok. */
+    error?: string;
 
 }
 

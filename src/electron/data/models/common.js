@@ -236,7 +236,6 @@ const LogMaintenancePlanTypes = {
     BySchedule: 1,
 }
 
-const ArchiveFilePrefix = 'archive_';
 
 class UserPreferencesStoreModel {
     /** @type {Record<string, string>} */
@@ -255,6 +254,8 @@ class UserPreferencesStoreModel {
     logMaintenanceRules;
     /** @type {LogMaintenanceHistory[]} */
     logMaintenanceHistory;
+    /** @type {string} When the last scheduled log backup was due, or when the schedule was last changed. */
+    lastScheduledLogBackup;
     /** @type {DpsMeterSettings} */
     dpsMeterSettings;
     /** @type {number} */
@@ -267,27 +268,42 @@ class LogMaintenanceRules {
     enableLogFileMaintenance = false;
     /** @type {LogMaintenancePlanTypes} */
     maintenancePlan = LogMaintenancePlanTypes.BySize;
-    /** @type {boolean} */
-    includeAllWatched = true;
-    /** @type {string[]} */
-    includeLogFiles = [];
-    /** @type {string[]} */
-    excludeLogFiles = [];
     /** @type {ScheduledTask | null} */
     logSchedule;
     /** @type {number} */
     maxLogFileSizeMb = 50;
+    /** @type {string} The folder the archives go in. Empty means the default, see defaultArchiveFolder. */
+    destination = '';
 
 }
 
+/** One log in a backup. */
+class LogMaintenanceHistoryLog {
+
+    /** @type {string} The log's full path, before it was renamed for the backup. */
+    source;
+    /** @type {string | null} The zip's full path, or null if the backup failed. */
+    output = null;
+    /** @type {number | null} The log's size in bytes. */
+    size = null;
+    /** @type {number | null} The zip's size in bytes. */
+    archivedSize = null;
+    /** @type {string | null} What went wrong, or null if the backup worked. */
+    error = null;
+
+}
+
+/** One backup, of one or more logs. */
 class LogMaintenanceHistory {
 
-    /** @type {Date} */
-    timestamp;
     /** @type {string} */
-    logSchedule;
-    /** @type {boolean} */
-    success;
+    startedAt;
+    /** @type {string} */
+    endedAt;
+    /** @type {'size' | 'schedule' | 'now' | 'startup'} What started the backup. */
+    trigger;
+    /** @type {LogMaintenanceHistoryLog[]} */
+    logs = [];
 
 }
 
@@ -444,8 +460,8 @@ module.exports = {
     ScheduledTask,
     LogMaintenancePlanTypes, 
     LogMaintenanceRules, 
-    ArchiveFilePrefix, 
     LogMaintenanceHistory, 
+    LogMaintenanceHistoryLog, 
     Version, 
     UserPreferencesStoreModel, 
     WinInfo, 

@@ -14,6 +14,8 @@ import { TriggersComponent } from './triggers/triggers.component';
 const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const nanoid = customAlphabet( alphabet, 16 );
 
+const settingsTab = 4;
+
 @Component( {
     selector: 'app-main',
     templateUrl: 'main.component.html',
@@ -27,6 +29,7 @@ export class MainComponent implements OnInit {
     public dkpEntries: DkpEntryModel[] = [];
     public logFile: string = 'Not Selected';
     public showConsole: boolean = true;
+    public selectedTab: number = 0;
     public enableFct: boolean = false;
     public showCriticalsInline: boolean = false;
     public overlays: OverlayWindowModel[] = [];
@@ -55,7 +58,6 @@ export class MainComponent implements OnInit {
     public transmitLabel: string | null = null;
     public archivePercent: number |  null = null;
     public archiveLabel: string = null;
-    public closeAfterArchive: boolean = false;
     public showingUpdateConfirmation: boolean = false;
 
     @ViewChild( 'fileSelector' ) private fileSelector: ElementRef<HTMLInputElement>;
@@ -123,6 +125,11 @@ export class MainComponent implements OnInit {
 
         } );
 
+        this.ipcService.onShowLogBackupHistory().subscribe( () => {
+            this.selectedTab = settingsTab;
+            this.settingsPanel.showLogBackupHistory();
+        } );
+
         this.ipcService.logFileChanged().subscribe( data => this.logFile = data );
         this.ipcService.consoleLogRequested().subscribe( data => console.log( 'from main', data ) );
         this.ipcService.getAppIsDev().subscribe( isDev => this.isDev = isDev );
@@ -183,10 +190,6 @@ export class MainComponent implements OnInit {
                 setTimeout( () => {
                     this.archiveLabel = null;
                     this.archivePercent = null;
-
-                    if ( this.closeAfterArchive ) {
-                        this.quitApp();
-                    }
                 }, 2500 );
             }
         } );
@@ -194,35 +197,23 @@ export class MainComponent implements OnInit {
         this.ipcService.onQuitFalure().subscribe( data => {
             if ( data.code === 'backup' ) {
                 this.dialogService.showQuestionDialog( 'Archive in Progress',
-                    [ 'There is an archive in progress', 'Ending the application may corrupt your archive file.' ],
+                    [ 'There is an archive in progress', 'If you close Nag now, the remaining logs are archived the next time it starts.' ],
                     [
                         {
                             question: [ 'Wait for the archive process to complete.' ],
                             buttonText: 'Close after Archiving',
-                            action: () => {
-                                if ( this.archivePercent > 0 ) {
-                                    this.closeAfterArchive = true;
-                                } else {
-                                    this.quitApp();
-                                }
-                            },
+                            action: () => this.ipcService.quitAfterBackup(),
                             cssClass: 'color-green',
                         },
                         // TODO: Add option to safely interrupt the archive process.
                         // {
                         //     question: [ 'Close Nag after the current file is archived.', 'If there are multiple files queued for archive, or a file is in the middle of archiving, those will be interrupted.', 'This will still leave the archive valid.' ],
                         //     buttonText: 'Safely Close Now',
-                        //     action: () => {
-                        //         if ( this.archivePercent > 0 ) {
-                        //             this.closeAfterArchive = true;
-                        //         } else {
-                        //             this.quitApp();
-                        //         }
-                        //     },
+                        //     action: () => { },
                         //     cssClass: '',
                         // },
                         {
-                            question: [ 'Close Nag immediately, without waiting to stop the archive process.', new ColoredString( 'This ~~may~~ corrupt your archive file.', '#f0c669', true ) ],
+                            question: [ 'Close Nag immediately, without waiting for the archive process.' ],
                             buttonText: 'Close Immediately',
                             action: () => this.quitApp( true ),
                             cssClass: 'color-orange',
@@ -290,9 +281,10 @@ export class MainComponent implements OnInit {
     }
 
     onChangeTabs( selectedIndex: number ): void {
+        this.selectedTab = selectedIndex;
         this.showConsole = selectedIndex === 0;
 
-        if ( selectedIndex === 4 ) {
+        if ( selectedIndex === settingsTab ) {
             this.settingsPanel.loadSettings();
         }
     }

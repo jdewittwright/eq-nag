@@ -7,7 +7,7 @@ const customAlphabet = require( 'nanoid' ).customAlphabet;
 const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const nanoid = customAlphabet( alphabet, 16 );
 
-const currentUserPreferencesDbVersion = 12;
+const currentUserPreferencesDbVersion = 13;
 
 /**
  * 
@@ -168,8 +168,29 @@ function executeDataMigration( data ) {
         data.version = 12;
 
     }
+    if ( !data.version || data.version < 13 ) {
+
+        // The old log backup history was only a time, a schedule and an unreliable
+        // success flag. Keep when the last scheduled backup was (an entry with a
+        // cron schedule), so there isn't an extra one after the update.
+        const history = data.logMaintenanceHistory ?? [];
+        data.lastScheduledLogBackup = data.lastScheduledLogBackup
+            ?? history.findLast( entry => /^[\d*]/.test( entry.logSchedule ?? '' ) )?.timestamp
+            ?? null;
+        data.logMaintenanceHistory = history.filter( entry => entry.startedAt != null );
+
+        // These were never used.
+        if ( data.logMaintenanceRules ) {
+            delete data.logMaintenanceRules.includeAllWatched;
+            delete data.logMaintenanceRules.includeLogFiles;
+            delete data.logMaintenanceRules.excludeLogFiles;
+        }
+
+        data.version = 13;
+
+    }
     
     return data.version !== startVersion;
 }
 
-module.exports = { migrateUserPreferencesData, currentUserPreferencesDbVersion };
+module.exports = { migrateUserPreferencesData, executeDataMigration, currentUserPreferencesDbVersion };

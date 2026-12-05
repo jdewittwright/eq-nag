@@ -12,6 +12,9 @@ const lineReadLengthLimit = 22000;
 const averageLineLength = 100;
 const maxReadSize = lineReadLengthLimit * averageLineLength;
 
+/** How often to look for a log that's missing, for example after a log backup. */
+const missingLogDelayMs = 250;
+
 let readDelayMs = 200;
 let readErrorDelayMs = 1000;
 let flushDelayMs = 1000;
@@ -35,6 +38,8 @@ class FileMonitor {
     #readErrorCount = 0;
     #monitoring = false;
     #stopMonitor = false;
+    /** @type {{ ino: bigint, dev: bigint } | null} The file that was last opened, to recognize it if it goes missing and comes back. */
+    #openedFile = null;
     /** @type {(position: number) => void} */
     #onStopped = null;
 
@@ -184,6 +189,80 @@ class FileMonitor {
 
     
     /**
+     * Checks whether the log path now points to a different file from the one
+     * that is open, for example after the log was renamed and EverQuest started a
+     * new one.
+     *
+     * @returns {Promise<boolean>} True if the log is missing, or is a different file from the open one.
+     *
+     * @param {fs.promises.FileHandle} file The open log file.
+     */
+    async #logWasReplaced( file ) {
+        let pathStats;
+        try {
+            pathStats = await fsp.stat( this.filePath, { bigint: true } );
+        } catch ( error ) {
+            // If the log is missing, it was renamed or deleted. Any other error,
+            // such as the file being busy, says nothing about that.
+            return error?.code === 'ENOENT';
+        }
+
+        if ( !pathStats.isFile() ) {
+            return true;
+        }
+
+        const openStats = await file.stat( { bigint: true } );
+
+        // Some file systems don't give files an ID. Then fall back to the size
+        // check in the read loop, which catches a new log once it's smaller than
+        // the read position.
+        if ( pathStats.ino === 0n || openStats.ino === 0n ) {
+            return false;
+        }
+
+        return pathStats.ino !== openStats.ino || pathStats.dev !== openStats.dev;
+    }
+
+
+
+
+
+
+
+
+
+
+    /**
+     * Checks whether a file that was just opened is the one that was open before.
+     * A log can go missing and come back, for example on a network drive.
+     *
+     * @returns {Promise<'same' | 'different' | 'unknown'>}
+     *
+     * @param {fs.promises.FileHandle} file The file that was just opened.
+     * @param {number} position How far the earlier file was read. A shorter file is a different one.
+     */
+    async #compareWithLastOpened( file, position ) {
+        const { ino, dev, size } = await file.stat( { bigint: true } );
+        const last = this.#openedFile;
+        this.#openedFile = { ino, dev };
+
+        // Some file systems don't give files an ID.
+        if ( last === null || last.ino === 0n || ino === 0n ) {
+            return 'unknown';
+        }
+        return ino === last.ino && dev === last.dev && size >= BigInt( position ) ? 'same' : 'different';
+    }
+
+
+
+
+
+
+
+
+
+
+    /**
      * Waits for the log file to exist, and then resolves the promise with the file stats.
      * 
      * @returns {Promise<fs.Stats>} A promise that resolves when the file exists.
@@ -206,6 +285,32 @@ class FileMonitor {
         } );
 
         return p;
+    }
+
+
+
+
+
+
+
+
+
+    
+    /**
+     * Waits for the log file to exist, or for monitoring to be stopped. After a
+     * log backup the log stays missing until EverQuest writes its next line,
+     * which can be days for a character that isn't logged in.
+     *
+     * @returns {Promise<boolean>} True if the log exists, false if monitoring was stopped first.
+     */
+    async #waitForLogFileOrStop() {
+        while ( !await this.checkFile() ) {
+            if ( this.#stopMonitor ) {
+                return false;
+            }
+            await new Promise( resolve => setTimeout( resolve, missingLogDelayMs ) );
+        }
+        return true;
     }
 
 
@@ -379,24 +484,174 @@ class FileMonitor {
 
         try {
 
-            let stats = await this.checkFile();
-            file = await fsp.open( this.filePath, 'r' );
+            /**
+             * Ends the monitoring after stopMonitoringLogFile was called.
+             */
+            const finishStop = async () => {
+                await file?.close();
+                file = null;
+                this.#monitoring = false;
+
+                if ( this.#onStopped ) {
+                    this.#onStopped( position );
+                }
+
+                resolve();
+            };
+
+            /**
+             * Opens the log, after waiting for it if it's missing. A new log is
+             * read from its start. The same log carries on where it was.
+             *
+             * @returns {Promise<boolean>} False if monitoring was stopped first.
+             *
+             * @param {boolean} [wasReplaced] True if the log is already known to be missing or different.
+             */
+            const openLog = async ( wasReplaced = false ) => {
+                const wasMissing = wasReplaced || !await this.checkFile();
+
+                if ( wasMissing && !await this.#waitForLogFileOrStop() ) {
+                    // Whoever carries on from here later will find a new log.
+                    position = 0;
+                    prevLines = [];
+                    await finishStop();
+                    return false;
+                }
+
+                file = await fsp.open( this.filePath, 'r' );
+
+                const compared = await this.#compareWithLastOpened( file, position );
+                if ( compared === 'different' || ( compared === 'unknown' && wasMissing ) ) {
+                    position = 0;
+                    prevLines = [];
+                }
+                return true;
+            };
+
+            let stats;
+            if ( !await openLog() ) {
+                return;
+            }
 
             let emptyReadCount = 0;
             let readCount = 0;
 
+            /**
+             * Splits text read from the log into lines and passes on the complete ones.
+             *
+             * @param {string} read The text read from the log.
+             */
+            const handleText = ( read ) => {
+                let lines = read.split( /\r\n|\r|\n/gmi ).filter( l => l?.length > 0 );
+
+                if ( lines.length > 0 ) {
+
+                    if ( !lines[ 0 ].match( /^\[(.*?)\]\s*/i ) ) {
+                        if ( prevLines?.length > 0 ) {
+                            // If the first line is incomplete, append it to the last line of the previous read.
+                            lines[ 0 ] = prevLines[ prevLines.length - 1 ] + lines[ 0 ];
+                        } else {
+                            // If there are no previous lines, we ignore the first line.
+                            lines.shift();
+                        }
+                    }
+
+                    let incompleteLine = undefined;
+                    if ( lines.length > 0 && !lines[ lines.length - 1 ].match( /^\[(.*?)\]\s*/i ) ) {
+                        // If the last line is incomplete, we ignore it for now.
+                        incompleteLine = lines.pop();
+                    }
+
+                    onChunkRead( lines );
+
+                    if ( incompleteLine ) {
+                        // If there was an incomplete line, we add it to the prevLines array.  This will be prepended to the next read's first line.
+                        lines.push( incompleteLine );
+                        incompleteLine = undefined;
+                    }
+                    prevLines = lines;
+
+                    readCount = 0;
+                    emptyReadCount = 0;
+                }
+            };
+
+            /**
+             * Reads whatever is left of the open file after the log was replaced,
+             * so triggers on its last lines still fire.
+             */
+            const finishOldFile = async () => {
+                const remaining = Number( ( await file.stat() ).size ) - position;
+                if ( remaining > 0 && remaining <= maxReadSize ) {
+                    const data = await file.read( Buffer.alloc( remaining ), 0, remaining, position );
+                    position += data.bytesRead;
+                    handleText( data.buffer.toString( 'utf-8', 0, data.bytesRead ) );
+                }
+            };
+
+            /**
+             * Handles an error while reading, retrying until there have been too many.
+             *
+             * @param {any} error The error.
+             */
+            const onReadError = async ( error ) => {
+                sendException( {
+                    label: 'LogMonitor.MonitorLines',
+                    message: `${error}`,
+                    payload: error,
+                } );
+
+                if ( file ) {
+                    await file.close().catch( () => { } );
+                }
+
+                this.#readErrorCount++;
+                if ( this.#readErrorCount >= maxReadErrors ) {
+                    this.#monitoring = false;
+                    reject( error );
+                } else {
+                    setTimeout( () => this.#doMonitorLines( onChunkRead, resolve, reject, position, prevLines ), readErrorDelayMs );
+                }
+            };
+
             const parse = async () => {
 
-                let exists = fs.existsSync( this.filePath );
+                try {
+                    if ( await this.#logWasReplaced( file ) ) {
+                        // The log was renamed or deleted, for example by a log
+                        // backup. Finish the old file, then follow the new log
+                        // from its start once EverQuest creates it.
+                        await finishOldFile();
+                        sendLog( `File Monitor > ${this.filePath} was replaced, waiting for the new log file.` );
 
-                if ( !exists ) {
-                    sendLog( `File Monitor > ${this.filePath} does not exist, waiting for new log file.` );
-                    stats = await this.waitForLogFile();
-                    file?.close();
-                    file = await fsp.open( this.filePath, 'r' );
+                        // Closed before waiting, so the old file isn't held open.
+                        await file.close();
+                        file = null;
+
+                        if ( !await openLog( true ) ) {
+                            return;
+                        }
+
+                        setTimeout( () => parse(), readDelayMs );
+                        return;
+                    }
+                } catch ( error ) {
+                    await onReadError( error );
+                    return;
                 }
 
                 stats = await this.checkFile();
+
+                if ( !stats ) {
+                    // The log went missing since the check above, or can't be
+                    // checked right now; the next check handles it.
+                    if ( this.#stopMonitor ) {
+                        await finishStop();
+                        return;
+                    }
+                    setTimeout( () => parse(), readDelayMs );
+                    return;
+                }
 
                 if ( stats.size < position ) {
                     sendLog( `File Monitor > ${this.filePath} exists, resetting read position.` );
@@ -459,76 +714,20 @@ class FileMonitor {
                     } else {
                         emptyReadCount = 0;
                     }
-                    
-                    let lines = read.split( /\r\n|\r|\n/gmi ).filter( l => l?.length > 0 );
-                    
-                    if ( lines.length > 0 ) {
 
-                        if ( !lines[ 0 ].match( /^\[(.*?)\]\s*/i ) ) {
-                            if ( prevLines?.length > 0 ) {
-                                // If the first line is incomplete, append it to the last line of the previous read.
-                                lines[ 0 ] = prevLines[ prevLines.length - 1 ] + lines[ 0 ];
-                            } else {
-                                // If there are no previous lines, we ignore the first line.
-                                lines.shift();
-                            }
-                        }
+                    handleText( read );
 
-                        let incompleteLine = undefined;
-                        if ( !lines[ lines.length - 1 ].match( /^\[(.*?)\]\s*/i ) ) {
-                            // If the last line is incomplete, we ignore it for now.
-                            incompleteLine = lines.pop();
-                        }
-    
-                        onChunkRead( lines );
-
-                        if ( incompleteLine ) {
-                            // If there was an incomplete line, we add it to the prevLines array.  This will be prepended to the next read's first line.
-                            lines.push( incompleteLine );
-                            incompleteLine = undefined;
-                        }
-                        prevLines = lines;
-    
-                        readCount = 0;
-                        emptyReadCount = 0;
-                    }
-                    
                     if ( !this.#stopMonitor ) {
                         this.#readErrorCount = 0;
                         setTimeout( () => parse(), readDelayMs );
     
                     } else {
-                        await file.close();
-                        this.#monitoring = false;
-    
-                        if ( this.#onStopped ) {
-                            this.#onStopped( position );
-                        }
-    
-                        resolve();
+                        await finishStop();
                     }
 
                 } catch ( error ) {
-
-                    sendException( {
-                        label: 'LogMonitor.MonitorLines',
-                        message: `${error}`,
-                        payload: error,
-                    } );
-
-                    if ( file ) {
-                        await file.close();
-                    }
-
-                    this.#readErrorCount++;
-                    if ( this.#readErrorCount >= maxReadErrors ) {
-                        this.#monitoring = false;
-                        reject( error );
-                    } else {
-                        setTimeout( () => this.#doMonitorLines( onChunkRead, resolve, reject, position, prevLines ), readErrorDelayMs );
-                    }
+                    await onReadError( error );
                 }
-                
 
             };
 
@@ -583,6 +782,8 @@ class FileMonitor {
                 return;
             } else {
                 this.#monitoring = true;
+                // The start position belongs to the log that's there now.
+                this.#openedFile = null;
             }
 
             let resolver = ( value ) => {

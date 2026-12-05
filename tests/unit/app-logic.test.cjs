@@ -1,4 +1,4 @@
-// Tests for saving and recovering data, log backups, regex safety and the GINA search.
+// Tests for saving and recovering data, regex safety, the GINA search and the log bootstrap.
 // Everything happens in a temporary folder. Electron is replaced with a small stub.
 const Module = require( 'module' );
 const fs = require( 'fs' );
@@ -101,49 +101,6 @@ const hash = f => crypto.createHash( 'sha1' ).update( fs.readFileSync( f ) ).dig
     fs.writeFileSync( file( 'crash.json.tmp' ), '{"v":"ha' );
     check( 'Partial temp file from a crash is ignored', mk( 'crash' ).parseDataFile().v === 'good' );
 
-    // --== Log backup ==--
-    const AdmZip = require( path.join( appDir, 'node_modules/adm-zip' ) );
-    const LogBackup = require( path.join( appDir, 'src/electron/threads/log-backup.js' ) );
-    const waitFor = async c => { for ( let i = 0; i < 100 && !sent.some( s => c.includes( s[ 0 ] ) ); i++ ) await new Promise( r => setTimeout( r, 50 ) ); };
-    const eq = n => { const d = path.join( tmp, n, 'Logs' ); fs.mkdirSync( d, { recursive: true } ); return d; };
-
-    let logs = eq( 'good' );
-    fs.writeFileSync( path.join( logs, 'archive_eqlog_A_x.txt' ), '[line] a\r\n'.repeat( 2000 ) );
-    fs.writeFileSync( path.join( logs, 'archive_eqlog_B_x.txt' ), '[line] b\r\n'.repeat( 2000 ) );
-    sent.length = 0;
-    LogBackup( [ path.join( logs, 'archive_eqlog_A_x.txt' ), path.join( logs, 'archive_eqlog_B_x.txt' ) ], path.dirname( logs ), [], 1 );
-    await waitFor( [ 'window:child:close', 'log:backup:critical-failure' ] );
-    await flush();
-    let zip = new AdmZip( path.join( logs, 'LogArchive.zip' ) );
-    check( 'Good backup archives both logs', zip.getEntries().length === 2, zip.getEntries().length );
-    check( 'Archived contents are complete', zip.getEntries().every( e => e.getData().length === 20000 ) );
-    check( 'Good backup removes the originals', !fs.existsSync( path.join( logs, 'archive_eqlog_A_x.txt' ) ) && !fs.existsSync( path.join( logs, 'archive_eqlog_B_x.txt' ) ) );
-    check( 'Good backup leaves no temp file', !fs.existsSync( path.join( logs, 'LogArchive.zip.tmp' ) ) );
-    check( 'Good backup reports no failure', !sent.some( s => s[ 0 ] === 'log:backup:critical-failure' ) );
-
-    // The second file fails partway, with an existing archive in place.
-    logs = eq( 'bad' );
-    const prior = new AdmZip(); prior.addFile( 'old.txt', Buffer.from( 'old logs' ) ); prior.writeZip( path.join( logs, 'LogArchive.zip' ) );
-    const priorHash = hash( path.join( logs, 'LogArchive.zip' ) );
-    fs.writeFileSync( path.join( logs, 'archive_eqlog_C_x.txt' ), '[line] c\r\n'.repeat( 2000 ) );
-    fs.mkdirSync( path.join( logs, 'LogArchive.zip.tmp' ) );   // Makes writing the new archive fail.
-    fs.writeFileSync( path.join( logs, 'LogArchive.zip.tmp', 'x' ), 'x' );
-    sent.length = 0;
-    LogBackup( [ path.join( logs, 'archive_eqlog_C_x.txt' ) ], path.dirname( logs ), [], 1 );
-    await waitFor( [ 'window:child:close', 'log:backup:critical-failure' ] );
-    await flush();
-    check( 'Failed backup keeps the original log', fs.existsSync( path.join( logs, 'archive_eqlog_C_x.txt' ) ) );
-    check( 'Failed backup leaves the existing archive unchanged', hash( path.join( logs, 'LogArchive.zip' ) ) === priorHash );
-    check( 'Failed backup is reported', sent.some( s => s[ 0 ] === 'log:backup:critical-failure' ) );
-    check( 'Failed backup does not say it finished', !sent.some( s => s[ 0 ] === 'window:child:close' ) );
-
-    // A log that can't be read.
-    logs = eq( 'unreadable' );
-    sent.length = 0;
-    LogBackup( [ path.join( logs, 'does-not-exist.txt' ) ], path.dirname( logs ), [], 1 );
-    await waitFor( [ 'window:child:close', 'log:backup:critical-failure' ] );
-    check( 'A missing log is reported instead of hanging', sent.some( s => s[ 0 ] === 'log:backup:critical-failure' ) );
-
     // --== Regex checks ==--
     const { hasNestedRepetition, canHang, isSuspect } = require( path.join( appDir, 'src/electron/utilities/regex-safety.js' ) );
     for ( const p of [ '^(a+)+$', '(.*)*x', '(?<n>\\w+\\s?)+$', '(a|b)+c', '({S} )+', '((a)+)*', '(x{2,})+' ] ) check( `Flags ${p}`, hasNestedRepetition( p ) );
@@ -225,8 +182,7 @@ const hash = f => crypto.createHash( 'sha1' ).update( fs.readFileSync( f ) ).dig
     electronStub.BrowserWindow = class {}; electronStub.screen = {};
     const LogBootstrap = require( path.join( appDir, 'src/electron/log-bootstrap.js' ) );
     const bootstrap = new LogBootstrap();
-    let result = 'resolved'; await bootstrap.backupLogFiles( {}, 0 ).catch( e => { result = `rejected: ${e}`; } );
-    check( 'A backup with no log files finishes without an error', result === 'resolved', result );
+    check( 'Nag can close before the log watchers have started', bootstrap.isBackupProcessing === false );
 
     fs.rmSync( tmp, { recursive: true, force: true } );
     finish();

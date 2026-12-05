@@ -64,6 +64,8 @@ try {
         check( `Web security stays on (${b.where})`, !/webSecurity\s*:\s*false/.test( b.text ) );
     }
 
+    check( 'The log watchers aren\'t slowed down in the background', /backgroundThrottling\s*:\s*false/.test( workerPrefs ) );
+
     // Only these preloads need Node, so only their windows may skip the sandbox.
     const unsandboxedPreloads = [ 'death-recap', '${worker}' ];
     for ( const b of all ) {
@@ -83,12 +85,16 @@ try {
     check( '@electron/remote isn\'t a dependency', !pkg.dependencies[ '@electron/remote' ] );
 
     // --== Worker pages ==--
-    for ( const page of [ 'log-watcher', 'combat-watcher', 'log-backup' ] ) {
+    for ( const page of [ 'log-watcher', 'combat-watcher' ] ) {
         const html = read( `src/electron/threads/${page}.html` );
         check( `The ${page} page runs no scripts`, !/<script/i.test( html ) );
         check( `The ${page} page blocks scripts`, /Content-Security-Policy[^>]*default-src 'none'/.test( html ) && !/script-src/.test( html ) );
         check( `The ${page} preload exists`, fs.existsSync( path.join( appDir, `src/electron/preloaders/${page}.js` ) ) );
     }
+
+    // Log backups run in a utilityProcess, not in an unsandboxed window.
+    check( 'The log backup window is gone', !fs.existsSync( path.join( appDir, 'src/electron/threads/log-backup.html' ) ) && !fs.existsSync( path.join( appDir, 'src/electron/preloaders/log-backup.js' ) ) );
+    check( 'Log backups run in a utilityProcess', /utilityProcess\.fork\(/.test( read( 'src/electron/log-archiver.js' ) ) );
 
     // --== Preloads ==--
     for ( const file of jsFiles( 'src/electron/preloaders' ) ) {

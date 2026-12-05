@@ -3,7 +3,7 @@ import { DialogService } from 'src/app/dialogs/dialog.service';
 import { IpcService } from 'src/app/ipc.service';
 import { MatTable } from '@angular/material/table';
 import { customAlphabet } from 'nanoid';
-import { ActionTypes, CapturePhrase, DeathRecapPreferences, LogMaintenanceRules, LogMaintenancePlanTypes, OverlayWindowModel, TriggerAction, TriggerModel, ScheduledTask, Range, SettingsKeys, SharedTriggerPermissions, DpsMeterSettings } from 'src/app/core.model';
+import { ActionTypes, CapturePhrase, DeathRecapPreferences, LogMaintenanceRules, LogMaintenanceHistory, LogMaintenancePlanTypes, OverlayWindowModel, TriggerAction, TriggerModel, ScheduledTask, Range, SettingsKeys, SharedTriggerPermissions, DpsMeterSettings } from 'src/app/core.model';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { SetupService } from 'src/app/setup/setup.service';
 const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -52,6 +52,21 @@ export class SettingsComponent implements OnInit {
     public logMaintenanceRules: LogMaintenanceRules = new LogMaintenanceRules();
     public logTime: string|null;
     public logDays: number[] = [];
+    /** What's in the archive folder box. It's only saved in the rules if archives can be written there. */
+    public archiveFolder: string = '';
+    /** The folder archives go in when none is chosen, or null if that's each log's own folder. */
+    public defaultArchiveFolder: string | null = null;
+    public archiveFolderError: string | null = null;
+    public checkingArchiveFolder: boolean = false;
+    public backingUpLogs: boolean = false;
+    /** The latest log backups, newest first. */
+    public logBackups: LogMaintenanceHistory[] = [];
+    public readonly backupTriggerNames: Record<LogMaintenanceHistory['trigger'], string> = {
+        size: 'Log size',
+        schedule: 'Schedule',
+        now: 'Back up now',
+        startup: 'Nag starting',
+    };
     public allowPrerelease: boolean = false;
     public enableCheckWindowPosition: boolean = true;
     // public enableGpuAcceleration: boolean = false;
@@ -71,6 +86,7 @@ export class SettingsComponent implements OnInit {
     private overlays: OverlayWindowModel[] = [];
 
     @Input() public characterList: CharactersListComponent;
+    @ViewChild( 'archiveHistoryHeader', { static: true } ) public archiveHistoryHeader: ElementRef<HTMLDivElement>;
     @ViewChild( 'combatStatisticsGroup', { static: true } ) public combatStatisticsGroup: ElementRef<HTMLFieldSetElement>;
 
     constructor(
@@ -106,6 +122,8 @@ export class SettingsComponent implements OnInit {
         } );
 
         this.loadSettings();
+        this.loadDefaultArchiveFolder();
+        this.ipcService.watchLogBackupHistory().subscribe( history => this.logBackups = [ ...history ].reverse() );
     }
 
 
@@ -171,6 +189,7 @@ export class SettingsComponent implements OnInit {
         this.ipcService.getSetting<LogMaintenanceRules>( SettingsKeys.logMaintenanceRules ).subscribe( f => {
 
             this.logMaintenanceRules = f;
+            this.archiveFolder = f.destination ?? '';
             this.logTime = `${f.logSchedule?.hour ?? 0}:${f.logSchedule?.minute ?? 0}`;
 
             if ( f.logSchedule?.dayOfWeek instanceof Array ) {
@@ -213,6 +232,122 @@ export class SettingsComponent implements OnInit {
         }
         
         this.updateSetting( this.settingsKeys.logMaintenanceRules, this.logMaintenanceRules, 5 * 1000 );
+    }
+
+    /**
+     * Loads the folder archives go in when none is chosen. It changes when the
+     * EverQuest folder does.
+     */
+    public loadDefaultArchiveFolder(): void {
+        this.ipcService.getDefaultArchiveFolder().subscribe( folder => this.defaultArchiveFolder = folder );
+    }
+
+    /**
+     * Asks the user for the archive folder, and saves it.
+     */
+    public browseForArchiveFolder(): void {
+        this.ipcService.browseForArchiveFolder( this.logMaintenanceRules.destination || this.defaultArchiveFolder ).subscribe( folder => {
+            if ( folder ) {
+                this.archiveFolder = folder;
+                this.saveArchiveFolder();
+            }
+        } );
+    }
+
+    /**
+     * Saves the folder in the archive folder box, if archives can be written
+     * there. If it doesn't exist, asks whether to create it.
+     *
+     * @param create Creates the folder if it doesn't exist.
+     */
+    public saveArchiveFolder( create: boolean = false ): void {
+
+        const save = ( folder: string ) => {
+            this.archiveFolder = folder;
+            this.archiveFolderError = null;
+            if ( folder !== ( this.logMaintenanceRules.destination ?? '' ) ) {
+                this.logMaintenanceRules.destination = folder;
+                this.updateSetting( this.settingsKeys.logMaintenanceRules, this.logMaintenanceRules );
+                this.snackBar.open( folder ? `Log archives will be saved in ${folder}.` : 'Log archives will be saved in the default folder.', 'Dismiss', { duration: 5000 } );
+            }
+        };
+
+        if ( this.archiveFolder.trim().length === 0 ) {
+            save( '' );
+            return;
+        }
+
+        // A network drive can take a while to answer.
+        this.checkingArchiveFolder = true;
+        this.ipcService.checkArchiveFolder( this.archiveFolder, create ).subscribe( {
+            next: check => {
+                this.checkingArchiveFolder = false;
+
+                if ( check.status === 'ok' ) {
+                    save( check.folder );
+
+                } else if ( check.status === 'missing' ) {
+                    this.dialogService.showAskDialog(
+                        'Create Folder',
+                        `${check.error} Do you want to create it?`,
+                        'Click "Yes" to create the folder and save log archives there.',
+                        'Click "No" to keep the current archive folder.',
+                        confirmed => {
+                            if ( confirmed === true ) {
+                                this.saveArchiveFolder( true );
+                            } else {
+                                this.archiveFolder = this.logMaintenanceRules.destination ?? '';
+                                this.archiveFolderError = null;
+                            }
+                        } );
+
+                } else {
+                    this.archiveFolderError = check.error;
+                }
+            },
+            error: error => {
+                this.checkingArchiveFolder = false;
+                this.archiveFolderError = `${error?.message ?? error}`;
+            },
+        } );
+    }
+
+    /**
+     * Archives every watched log that isn't empty.
+     */
+    public backUpLogsNow(): void {
+        this.backingUpLogs = true;
+        const finish = ( message: string ) => {
+            this.backingUpLogs = false;
+            this.snackBar.open( message, 'Dismiss', { duration: 5000 } );
+        };
+        this.ipcService.backUpLogsNow().subscribe( {
+            next: ( { archived, failed } ) => finish(
+                failed > 0 ? `${failed} of ${archived + failed} logs couldn't be archived. See the archive history.` :
+                archived > 0 ? `Logs archived: ${archived}.` :
+                'There are no logs to archive.' ),
+            error: () => finish( 'The logs couldn\'t be archived.' ),
+        } );
+    }
+
+    /**
+     * Scrolls to the archive history.
+     */
+    public showLogBackupHistory(): void {
+        // The tab has to be on screen first, if it wasn't the selected one.
+        window.setTimeout( () => this.archiveHistoryHeader.nativeElement.scrollIntoView( { block: 'center' } ), 250 );
+    }
+
+    /** Returns the name of a file, without its folder. */
+    public fileName( path: string | null ): string {
+        return path?.split( /[\\/]/ ).pop() ?? '';
+    }
+
+    /** Returns a file's size as text. */
+    public fileSize( bytes: number | null ): string {
+        return bytes == null ? '' :
+            bytes < 1024 * 1024 ? `${Math.max( 1, Math.round( bytes / 1024 ) ).toLocaleString()} KB` :
+            `${( bytes / 1024 / 1024 ).toLocaleString( undefined, { maximumFractionDigits: 1 } )} MB`;
     }
 
 

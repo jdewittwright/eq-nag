@@ -38,6 +38,7 @@ import ForwardRef from "./src/electron/forward-ref.js";
 import WindowManager from "./src/electron/window-manager.js";
 import CharacterDatabaseStore from "./src/electron/data/character-database.js";
 import LogBootstrapper from "./src/electron/log-bootstrap.js";
+import { backupFailureText } from "./src/electron/log-backup-notification.js";
 import GameResources from "./src/electron/data/game-resources.js";
 import FilesDatabaseStore from "./src/electron/data/files-database.js";
 import GinaImporter from "./src/electron/gina-importer.js";
@@ -47,17 +48,13 @@ import { registerWindowIpc } from "./src/electron/window-ipc.js";
 import {
   IpcMessage,
   Progress,
-  ScheduledTask,
-  LogMaintenanceRules,
   Version,
-  WinInfo,
-  LogMaintenancePlanTypes
+  WinInfo
 } from "./src/electron/data/models/common.js";
 
 import { LogFileLocation } from "./src/electron/data/log-file-location.js";
 import * as VerifiedPlayersStore from "./src/electron/data/verified-players.js";
 
-import cronParser from "cron-parser";
 import { DateUtilities } from "./src/electron/utilities/dates.js";
 import CombatDatabase from "./src/electron/data/combat-database.js";
 import activeWindow from "active-win";
@@ -142,11 +139,37 @@ function createTray() {
         mainWindow.show();
     } );
 
+    // Failed log backups are the only notifications from the tray.
+    appTrayMenu.on( 'balloon-click', () => {
+        if ( !mainWindow || mainWindow.isDestroyed() ) {
+            return;
+        }
+        if ( mainWindow.isMinimized() ) {
+            mainWindow.restore();
+        }
+        mainWindow.show();
+        mainWindow.webContents.send( 'log:backup:show-history' );
+    } );
+
     appTrayMenu.setToolTip( 'Nag' );
     appTrayMenu.setContextMenu( contextMenu );
 
     return appTrayMenu;
 }
+
+/**
+ * Tells the user that a log backup failed. The notification comes from the tray
+ * icon, because Electron's own Notification needs a shortcut in the Start menu,
+ * which the portable version doesn't have.
+ */
+logBootstrap.onLogBackupFailed = entry => {
+    if ( entry.trigger === 'now' && mainWindow?.isFocused() ) {
+        // The window they pressed the button in already says so.
+        return;
+    }
+    // No sound, so it can't be mistaken for a trigger.
+    trayMenu?.displayBalloon( { ...backupFailureText( entry ), iconType: 'error', noSound: true } );
+};
 
 const checkForUpdates = () => {
     if ( !doUpdateCheck ) {
@@ -340,12 +363,12 @@ app.on( 'web-contents-created', ( event, contents ) => {
 /** @type {WeakMap<Electron.WebContents, string>} */
 const pageLoadUrls = new WeakMap();
 
-// The hidden worker windows (log watcher, combat watcher, log backup, scraper)
+// The hidden worker windows (log watcher, combat watcher, scraper)
 // are left to the code that runs them, e.g. the log watcher's hang watchdog
 // crashes and replaces hung watchers on purpose.  Every other window is one of
 // Nag's own pages.  (Those can't be matched by address: once Angular starts,
 // the main window and its dialogs report addresses like file:///F:/#/dashboard.)
-const workerPageRegex = /\/threads\/(log-watcher|combat-watcher|log-backup|scraper-eqsr)\.html/i;
+const workerPageRegex = /\/threads\/(log-watcher|combat-watcher|scraper-eqsr)\.html/i;
 /** A page that crashes this many times within the time window isn't reloaded again. */
 const pageCrashLimit = 3;
 const pageCrashWindowMs = 60 * 1000;
@@ -688,6 +711,14 @@ async function requestQuit( forceQuit, sender ) {
 
 ipcMain.on( 'app:quit', ( event, forceQuit ) => requestQuit( forceQuit, event.sender ) );
 
+ipcMain.on( 'app:quit:after-backup', async event => {
+    await logBootstrap.whenBackupDone();
+    // The user may have chosen this twice, or closed Nag in the meantime.
+    if ( !quitCalled ) {
+        await requestQuit( false, event.sender );
+    }
+} );
+
 process.on( 'exit', () => {
     !quitCalled && app.quit();
 } );
@@ -886,18 +917,6 @@ ipcMain.on( 'death-recap:find-deaths:results',
     }
 );
 
-ipcMain.on( 'main:archive:progress',
-    /**
-     * Passes the backup progress event to the main window.
-     * 
-     * @param {any} event Event args.
-     * @param {Progress} progress The current backup progress.
-     */
-    ( event, progress ) => {
-        mainWindow.webContents.send( 'archive:progress', progress );
-    }
-);
-
 // TODO: Update the github pages with a list of available console commands.
 ipcMain.on( 'console:command',
     /**
@@ -912,12 +931,13 @@ ipcMain.on( 'console:command',
             if ( commands[ 0 ] === 'log' ) {
                 if ( commands.length > 1 ) {
                     if ( commands[ 1 ] === 'backup' ) {
-                        try {
-                            await logBootstrap.backupLogFiles( userPreferences.logMaintenanceRules, userPreferences.logMaintenanceHistory?.length ?? 0 );
-                            event.sender.send( 'console:success', { label: 'Backup Event', message: 'Log backup completed successfully.', timestamp: new Date() } );
-                        } catch ( error ) {
-                            log.error( error );
-                            event.sender.send( 'console:error', { label: 'Backup Event', message: 'Log backup failed.', timestamp: new Date(), payload: error } );
+                        const { archived, failed } = await logBootstrap.backUpLogsNow();
+                        if ( failed.length > 0 ) {
+                            event.sender.send( 'console:error', { label: 'Backup Event', message: `Log backup failed for ${failed.length} of ${archived.length + failed.length} logs.`, timestamp: new Date(), payload: failed } );
+                        } else if ( archived.length > 0 ) {
+                            event.sender.send( 'console:success', { label: 'Backup Event', message: `Log backup completed successfully. Logs archived: ${archived.length}.`, timestamp: new Date() } );
+                        } else {
+                            event.sender.send( 'console:success', { label: 'Backup Event', message: 'There are no logs to back up.', timestamp: new Date() } );
                         }
                     }
                 }
@@ -992,49 +1012,6 @@ ipcMain.on( 'cache:clear',
 var mainWindowRef = new ForwardRef( () => mainWindow ? mainWindow : null );
 var logBootstrapRef = new ForwardRef( () => logBootstrap ? logBootstrap : null );
 
-/**
- * Executes the scheduled backup.
- * 
- * @param {Date} intervalDate The interval date.
- * @param {LogMaintenanceRules} rules The log maintenance rules.
- * @param {string} cronSchedule The log cron schedule.
- */
-const executeScheduledLogMaintenance = async ( intervalDate, rules, cronSchedule ) => {
-    
-    try {
-        await logBootstrap.backupLogFiles( rules, userPreferences.logMaintenanceHistory?.length ?? 0 );
-        userPreferences.addLogMaintenanceHistory( intervalDate, cronSchedule, true );
-        
-    } catch ( error ) {
-        log.error( error );
-
-    }
-
-}
-
-const scheduler = async () => {
-    if ( userPreferences.logMaintenanceRules?.enableLogFileMaintenance === true && userPreferences.logMaintenanceRules?.logSchedule != null && userPreferences.logMaintenanceRules.maintenancePlan === LogMaintenancePlanTypes.BySchedule && !logBootstrap.isBackupProcessing ) {
-        const logSchedule = Object.assign( new ScheduledTask(), userPreferences.logMaintenanceRules.logSchedule );
-        const lastMaintained = userPreferences.lastMaintenanceCycleDate;
-        var interval = cronParser.parseExpression( logSchedule.toCronSchedule() );
-
-        if ( interval.hasPrev() ) {
-            var prevInterval = interval.prev().toDate();
-            
-            if ( lastMaintained == null || lastMaintained.getTime() < prevInterval.getTime() ) {
-                // Time to execute a backup!
-                executeScheduledLogMaintenance( prevInterval, userPreferences.logMaintenanceRules, logSchedule.toCronSchedule() );
-            }
-            
-        }
-
-    }
-
-    setTimeout( () => {
-        scheduler();
-    }, 1000 * 60 );
-};
-
 app.whenReady().then( () => {
 
     registerWindowIpc();
@@ -1065,10 +1042,6 @@ app.whenReady().then( () => {
         characterDatabase.removeFromDisabledTriggers( trigger.triggerId );
         sendTick( true );
     } );
-
-    setTimeout( () => {
-        scheduler();
-    }, 1000 );
 } );
 
 /** @type {Electron.WebContents[]} */
