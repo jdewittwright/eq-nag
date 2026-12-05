@@ -100,6 +100,26 @@ html {
         }
     }
 
+    // The time picker only takes its colors from Material 3 themes, and Nag's is
+    // Material 2. Without these, it's white text on a white background.
+    .ngx-mat-timepicker-dialog {
+        --mat-sys-surface-container-high: #353535;
+        --mat-sys-surface-container-highest: #252525;
+        --mat-sys-on-surface: #ebebeb;
+        --mat-sys-outline: #6b6b6b;
+        --mat-sys-primary: #69f0ae;
+        --mat-sys-on-primary: #000000de;
+        --mat-sys-primary-container: #7b1fa2;
+        --mat-sys-on-primary-container: #fff;
+        --mat-sys-secondary-container: #7b1fa2;
+        --mat-sys-on-secondary-container: #fff;
+
+        // The circle behind the selected number, which the time picker clears.
+        .clock-face__number .mat-mdc-mini-fab:not(.mat-unthemed) {
+            background-color: var(--mat-sys-primary);
+        }
+    }
+
     .mat-mdc-table {
         --mat-table-header-headline-color: rgba(255, 255, 255, 0.7);
     }

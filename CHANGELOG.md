@@ -24,6 +24,10 @@ description, which Nag shows in the Update Notes window.
 - **Triggers don't miss lines when a log is replaced.** Lines written just before or after EverQuest started a new log could be skipped. Old lines also no longer set off triggers again if a log disappears for a moment.
 - **"Close after Archiving" always works.** At the start of a backup, the button could ask the same question again instead of waiting.
 - **Archived copies of logs aren't mistaken for characters.** Only real EverQuest logs are recognized when you add a character.
+- **The clock for the backup time works again.** It opened as a blank white box.
+- **The backup days show their full names.** A check mark cut off the names of the selected days.
+- **Long update notes have a scroll bar.** Before, you couldn't tell there was more to read.
+- **Nag's small icon is easier to see.** The line is brighter and thicker.
 - **Removed the extra gap below the hints in text boxes.**
 
 ## v0.4.1
