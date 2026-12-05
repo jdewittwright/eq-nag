@@ -34,7 +34,7 @@
         }
         @if (logMaintenanceRules.maintenancePlan === logMaintenancePlanTypes.BySchedule) {
           <div>
-            <mat-button-toggle-group name="daysOfWeek" aria-label="Days of the week to perform log maintenance" multiple class="daysOfWeekToggleGroup" (change)="saveLogMaintenance()" [(ngModel)]="logDays">
+            <mat-button-toggle-group name="daysOfWeek" aria-label="Days of the week to perform log maintenance" multiple hideMultipleSelectionIndicator class="daysOfWeekToggleGroup" (change)="saveLogMaintenance()" [(ngModel)]="logDays">
               <mat-button-toggle [value]="0">Sun</mat-button-toggle>
               <mat-button-toggle [value]="1">Mon</mat-button-toggle>
               <mat-button-toggle [value]="2">Tue</mat-button-toggle>
@@ -91,7 +91,7 @@
       @if (logBackups.length === 0) {
         <p>No logs have been archived yet.</p>
       } @else {
-        <div class="archive-history">
+        <div class="archive-history show-scrollbar">
           <table>
             <thead>
               <tr><th>Date</th><th>Started by</th><th>Log</th><th>Size</th><th>Zip size</th><th>Result</th></tr>
@@ -100,7 +100,7 @@
               <tbody>
                 @for (log of backup.logs; track $index; let first = $first) {
                   <tr>
-                    <td>{{first ? (backup.startedAt | date:'short') : ''}}</td>
+                    <td>{{first ? (backup.startedAt | date:'M/d/yy, h:mm:ss a') : ''}}</td>
                     <td>{{first ? backupTriggerNames[backup.trigger] : ''}}</td>
                     <td [title]="log.source">{{fileName(log.source)}}</td>
                     <td>{{fileSize(log.size)}}</td>
